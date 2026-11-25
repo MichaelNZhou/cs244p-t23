@@ -1,0 +1,482 @@
+[
+  {
+    "id": "a5f0c1d2e3b40001",
+    "type": "tab",
+    "label": "HX711 cloud dashboard",
+    "disabled": false,
+    "info": "Device -> HiveMQ Cloud (MQTT over TLS) -> this flow -> Dashboard at http://localhost:1880/dashboard/hx711"
+  },
+  {
+    "id": "a5f0c1d2e3b40010",
+    "type": "ui-base",
+    "name": "IoT@UCI",
+    "path": "/dashboard",
+    "appIcon": "",
+    "includeClientData": true,
+    "acceptsClientConfig": [
+      "ui-notification",
+      "ui-control"
+    ],
+    "showPathInSidebar": false,
+    "headerContent": "page",
+    "navigationStyle": "default",
+    "titleBarStyle": "default",
+    "showReconnectNotification": true,
+    "notificationDisplayTime": 1,
+    "showDisconnectNotification": true,
+    "allowInstall": false
+  },
+  {
+    "id": "a5f0c1d2e3b40011",
+    "type": "ui-theme",
+    "name": "IoT@UCI theme",
+    "colors": {
+      "surface": "#0064a4",
+      "primary": "#0064a4",
+      "bgPage": "#f8fafc",
+      "groupBg": "#ffffff",
+      "groupOutline": "#e2e8f0"
+    },
+    "sizes": {
+      "density": "default",
+      "pagePadding": "12px",
+      "groupGap": "12px",
+      "groupBorderRadius": "6px",
+      "widgetGap": "12px"
+    }
+  },
+  {
+    "id": "a5f0c1d2e3b40012",
+    "type": "ui-page",
+    "name": "HX711 Load Cell",
+    "ui": "a5f0c1d2e3b40010",
+    "path": "/hx711",
+    "icon": "scale-balance",
+    "layout": "grid",
+    "theme": "a5f0c1d2e3b40011",
+    "breakpoints": [
+      {
+        "name": "Default",
+        "px": 0,
+        "cols": 3
+      },
+      {
+        "name": "Tablet",
+        "px": 576,
+        "cols": 6
+      },
+      {
+        "name": "Small Desktop",
+        "px": 768,
+        "cols": 9
+      },
+      {
+        "name": "Desktop",
+        "px": 1024,
+        "cols": 12
+      }
+    ],
+    "order": 1,
+    "className": "",
+    "visible": "true",
+    "disabled": "false"
+  },
+  {
+    "id": "a5f0c1d2e3b40013",
+    "type": "ui-group",
+    "name": "Device T23",
+    "page": "a5f0c1d2e3b40012",
+    "width": 6,
+    "height": 1,
+    "order": 1,
+    "showTitle": true,
+    "className": "",
+    "visible": "true",
+    "disabled": "false",
+    "groupType": "default"
+  },
+  {
+    "id": "a5f0c1d2e3b40014",
+    "type": "ui-group",
+    "name": "History",
+    "page": "a5f0c1d2e3b40012",
+    "width": 6,
+    "height": 1,
+    "order": 2,
+    "showTitle": true,
+    "className": "",
+    "visible": "true",
+    "disabled": "false",
+    "groupType": "default"
+  },
+  {
+    "id": "a5f0c1d2e3b40021",
+    "type": "tls-config",
+    "name": "Verify broker (system CAs)",
+    "cert": "",
+    "key": "",
+    "ca": "",
+    "certname": "",
+    "keyname": "",
+    "caname": "",
+    "servername": "",
+    "verifyservercert": true,
+    "alpnprotocol": ""
+  },
+  {
+    "id": "a5f0c1d2e3b40020",
+    "type": "mqtt-broker",
+    "name": "HiveMQ Cloud",
+    "broker": "YOUR-CLUSTER-ID.s1.eu.hivemq.cloud",
+    "port": "8883",
+    "tls": "a5f0c1d2e3b40021",
+    "clientid": "",
+    "autoConnect": true,
+    "usetls": true,
+    "protocolVersion": "4",
+    "keepalive": "60",
+    "cleansession": true,
+    "autoUnsubscribe": true,
+    "birthTopic": "",
+    "birthQos": "0",
+    "birthRetain": "false",
+    "birthPayload": "",
+    "birthMsg": {},
+    "closeTopic": "",
+    "closeQos": "0",
+    "closeRetain": "false",
+    "closePayload": "",
+    "closeMsg": {},
+    "willTopic": "",
+    "willQos": "0",
+    "willRetain": "false",
+    "willPayload": "",
+    "willMsg": {},
+    "userProps": "",
+    "sessionExpiry": ""
+  },
+  {
+    "id": "a5f0c1d2e3b40102",
+    "type": "mqtt in",
+    "z": "a5f0c1d2e3b40001",
+    "name": "telemetry",
+    "topic": "iot/T23/telemetry",
+    "qos": "1",
+    "datatype": "json",
+    "broker": "a5f0c1d2e3b40020",
+    "nl": false,
+    "rap": true,
+    "rh": 0,
+    "inputs": 0,
+    "x": 150,
+    "y": 120,
+    "wires": [
+      [
+        "a5f0c1d2e3b40109",
+        "a5f0c1d2e3b40111"
+      ]
+    ]
+  },
+  {
+    "id": "a5f0c1d2e3b40109",
+    "type": "debug",
+    "z": "a5f0c1d2e3b40001",
+    "name": "raw telemetry",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto",
+    "x": 370,
+    "y": 80,
+    "wires": []
+  },
+  {
+    "id": "a5f0c1d2e3b40111",
+    "type": "function",
+    "z": "a5f0c1d2e3b40001",
+    "name": "extract weight",
+    "func": "// msg.payload is the parsed telemetry JSON, e.g.\n// {\"seq\":42,\"weight\":501.37,\"raw\":-123456,\"rssi\":-61,\"uptime_s\":420}\n// weight is null when the HX711 is not responding: skip those messages.\nconst w = msg.payload && msg.payload.weight;\nif (typeof w !== 'number' || !isFinite(w)) return null;\nreturn { payload: w, topic: 'weight' };\n",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 380,
+    "y": 160,
+    "wires": [
+      [
+        "a5f0c1d2e3b40112",
+        "a5f0c1d2e3b40113",
+        "a5f0c1d2e3b40114"
+      ]
+    ]
+  },
+  {
+    "id": "a5f0c1d2e3b40112",
+    "type": "ui-gauge",
+    "z": "a5f0c1d2e3b40001",
+    "name": "Weight gauge",
+    "group": "a5f0c1d2e3b40013",
+    "order": 2,
+    "width": 6,
+    "height": 4,
+    "gtype": "gauge-half",
+    "gstyle": "needle",
+    "title": "Weight",
+    "units": "g",
+    "icon": "",
+    "prefix": "",
+    "suffix": "",
+    "segments": [
+      {
+        "from": "0",
+        "color": "#5cd65c"
+      },
+      {
+        "from": "700",
+        "color": "#ffc800"
+      },
+      {
+        "from": "900",
+        "color": "#ea5353"
+      }
+    ],
+    "min": 0,
+    "max": 1000,
+    "sizeThickness": 16,
+    "sizeGap": 4,
+    "sizeKeyThickness": 8,
+    "styleRounded": true,
+    "styleGlow": false,
+    "className": "",
+    "value": "payload",
+    "valueType": "msg",
+    "x": 640,
+    "y": 140,
+    "wires": []
+  },
+  {
+    "id": "a5f0c1d2e3b40113",
+    "type": "ui-chart",
+    "z": "a5f0c1d2e3b40001",
+    "group": "a5f0c1d2e3b40014",
+    "name": "Weight over time",
+    "label": "Weight over time (g)",
+    "order": 1,
+    "chartType": "line",
+    "category": "weight",
+    "categoryType": "str",
+    "xAxisLabel": "",
+    "xAxisProperty": "",
+    "xAxisPropertyType": "timestamp",
+    "xAxisType": "time",
+    "xAxisFormat": "",
+    "xAxisFormatType": "auto",
+    "xmin": "",
+    "xmax": "",
+    "yAxisLabel": "g",
+    "yAxisProperty": "payload",
+    "yAxisPropertyType": "msg",
+    "ymin": "",
+    "ymax": "",
+    "action": "append",
+    "stackSeries": false,
+    "pointShape": "false",
+    "pointRadius": 4,
+    "showLegend": false,
+    "removeOlder": 1,
+    "removeOlderUnit": "3600",
+    "removeOlderPoints": "",
+    "colors": [
+      "#0064a4",
+      "#ff7f0e",
+      "#2ca02c"
+    ],
+    "textColor": [
+      "#666666"
+    ],
+    "textColorDefault": true,
+    "gridColor": [
+      "#e5e5e5"
+    ],
+    "gridColorDefault": true,
+    "width": 6,
+    "height": 6,
+    "className": "",
+    "interpolation": "linear",
+    "x": 650,
+    "y": 200,
+    "wires": [
+      []
+    ]
+  },
+  {
+    "id": "a5f0c1d2e3b40114",
+    "type": "function",
+    "z": "a5f0c1d2e3b40001",
+    "name": "sudden weight change",
+    "func": "// Sudden weight change detector.\n// Input: msg.payload = weight in g (from \"extract weight\").\n// Emits an alert object when the weight moves by THRESHOLD_G or more between two readings.\nconst THRESHOLD_G = 50;     // size of the jump that counts as \"sudden\" (same unit as the weight)\nconst COOLDOWN_MS = 5000;   // minimum time between two alerts\n\nconst w = msg.payload;\nconst prev = context.get('prev');\ncontext.set('prev', w);\nif (prev === undefined) return null;   // first reading: nothing to compare with\n\nconst delta = w - prev;\nif (Math.abs(delta) < THRESHOLD_G) return null;\n\nconst now = Date.now();\nif (now - (context.get('lastAlert') || 0) < COOLDOWN_MS) return null;\ncontext.set('lastAlert', now);\n\nreturn {\n  payload: {\n    type: 'weight_change',\n    direction: delta > 0 ? 'increase' : 'decrease',\n    delta: Math.round(delta * 100) / 100,\n    previous: prev,\n    current: w,\n    time: new Date(now).toISOString()\n  }\n};\n",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 400,
+    "y": 240,
+    "wires": [
+      [
+        "a5f0c1d2e3b40115",
+        "a5f0c1d2e3b40116"
+      ]
+    ]
+  },
+  {
+    "id": "a5f0c1d2e3b40115",
+    "type": "mqtt out",
+    "z": "a5f0c1d2e3b40001",
+    "name": "alert -> broker (retained)",
+    "topic": "iot/T23/alert",
+    "qos": "1",
+    "retain": "true",
+    "respTopic": "",
+    "contentType": "",
+    "userProps": "",
+    "correl": "",
+    "expiry": "",
+    "broker": "a5f0c1d2e3b40020",
+    "x": 680,
+    "y": 240,
+    "wires": []
+  },
+  {
+    "id": "a5f0c1d2e3b40116",
+    "type": "debug",
+    "z": "a5f0c1d2e3b40001",
+    "name": "weight alerts",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto",
+    "x": 670,
+    "y": 280,
+    "wires": []
+  },
+  {
+    "id": "a5f0c1d2e3b4010a",
+    "type": "mqtt in",
+    "z": "a5f0c1d2e3b40001",
+    "name": "status (Last Will)",
+    "topic": "iot/T23/status",
+    "qos": "1",
+    "datatype": "utf8",
+    "broker": "a5f0c1d2e3b40020",
+    "nl": false,
+    "rap": true,
+    "rh": 0,
+    "inputs": 0,
+    "x": 150,
+    "y": 320,
+    "wires": [
+      [
+        "a5f0c1d2e3b4010b",
+        "a5f0c1d2e3b4010c"
+      ]
+    ]
+  },
+  {
+    "id": "a5f0c1d2e3b4010b",
+    "type": "ui-text",
+    "z": "a5f0c1d2e3b40001",
+    "group": "a5f0c1d2e3b40013",
+    "order": 1,
+    "width": 6,
+    "height": 1,
+    "name": "Device status text",
+    "label": "Device status",
+    "format": "{{msg.payload}}",
+    "layout": "row-spread",
+    "style": false,
+    "font": "",
+    "fontSize": 16,
+    "color": "#717171",
+    "wrapText": false,
+    "className": "",
+    "value": "payload",
+    "valueType": "msg",
+    "x": 400,
+    "y": 300,
+    "wires": []
+  },
+  {
+    "id": "a5f0c1d2e3b4010c",
+    "type": "function",
+    "z": "a5f0c1d2e3b40001",
+    "name": "offline detector (TODO)",
+    "func": "// TODO (Node-RED): fire an alert when the device goes offline.\n// msg.payload is \"online\" or \"offline\" (topic iot/<TEAM_ID>/status).\n// 1. Remember the previous value with context.get('state') / context.set('state', ...).\n// 2. If the value CHANGED to \"offline\", return { payload: \"ALERT: device offline at <time>\" }.\n//    The notification node shows msg.payload on the dashboard.\n// 3. Otherwise return null (nothing is sent).\n// Optional: also return a message when it changes back to \"online\".\nreturn null;\n",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 400,
+    "y": 360,
+    "wires": [
+      [
+        "a5f0c1d2e3b4010d",
+        "a5f0c1d2e3b4010e"
+      ]
+    ]
+  },
+  {
+    "id": "a5f0c1d2e3b4010d",
+    "type": "ui-notification",
+    "z": "a5f0c1d2e3b40001",
+    "ui": "a5f0c1d2e3b40010",
+    "position": "top right",
+    "colorDefault": false,
+    "color": "#c62828",
+    "displayTime": "0",
+    "showCountdown": false,
+    "outputs": 1,
+    "allowDismiss": true,
+    "dismissText": "Dismiss",
+    "allowConfirm": false,
+    "confirmText": "Confirm",
+    "raw": false,
+    "className": "",
+    "name": "Offline alert (stays until dismissed)",
+    "x": 680,
+    "y": 340,
+    "wires": [
+      []
+    ]
+  },
+  {
+    "id": "a5f0c1d2e3b4010e",
+    "type": "debug",
+    "z": "a5f0c1d2e3b40001",
+    "name": "alerts",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto",
+    "x": 650,
+    "y": 400,
+    "wires": []
+  }
+]
