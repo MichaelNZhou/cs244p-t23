@@ -4,7 +4,7 @@
     "type": "tab",
     "label": "HX711 cloud dashboard",
     "disabled": false,
-    "info": "Device -> HiveMQ Cloud (MQTT over TLS) -> this flow -> Dashboard at http://localhost:1880/dashboard/hx711"
+    "info": "Device -> MQTT broker (TLS, certificate verified by the device) -> this flow. Every reading is signed by the device's ATECC608A; this flow verifies the signature, checks freshness and replays, and only then shows it on the dashboard at http://localhost:1880/dashboard/hx711. Requires functionExternalModules: true in settings.js (the verify node uses the built-in crypto module)."
   },
   {
     "id": "a5f0c1d2e3b40010",
@@ -159,10 +159,10 @@
     "id": "a5f0c1d2e3b40102",
     "type": "mqtt in",
     "z": "a5f0c1d2e3b40001",
-    "name": "telemetry",
+    "name": "telemetry (unverified)",
     "topic": "iot/T23/telemetry",
     "qos": "1",
-    "datatype": "json",
+    "datatype": "utf8",
     "broker": "a5f0c1d2e3b40020",
     "nl": false,
     "rap": true,
@@ -173,7 +173,7 @@
     "wires": [
       [
         "a5f0c1d2e3b40109",
-        "a5f0c1d2e3b40111"
+        "a5f0c1d2e3b40120"
       ]
     ]
   },
@@ -181,7 +181,7 @@
     "id": "a5f0c1d2e3b40109",
     "type": "debug",
     "z": "a5f0c1d2e3b40001",
-    "name": "raw telemetry",
+    "name": "raw telemetry (unverified)",
     "active": true,
     "tosidebar": true,
     "console": false,
@@ -199,7 +199,7 @@
     "type": "function",
     "z": "a5f0c1d2e3b40001",
     "name": "extract weight",
-    "func": "// msg.payload is the parsed telemetry JSON, e.g.\n// {\"seq\":42,\"weight\":501.37,\"raw\":-123456,\"rssi\":-61,\"uptime_s\":420}\n// weight is null when the HX711 is not responding: skip those messages.\nconst w = msg.payload && msg.payload.weight;\nif (typeof w !== 'number' || !isFinite(w)) return null;\nreturn { payload: w, topic: 'weight' };\n",
+    "func": "// msg.payload is the VERIFIED telemetry JSON (signature, freshness and replay checks passed), e.g.\n// {\"seq\":42,\"weight\":501.37,\"raw\":-123456,\"rssi\":-61,\"uptime_s\":420}\n// weight is null when the HX711 is not responding: skip those messages.\nconst w = msg.payload && msg.payload.weight;\nif (typeof w !== 'number' || !isFinite(w)) return null;\nreturn { payload: w, topic: 'weight' };\n",
     "outputs": 1,
     "timeout": 0,
     "noerr": 0,
@@ -402,7 +402,7 @@
     "width": 6,
     "height": 1,
     "name": "Device status text",
-    "label": "Device status",
+    "label": "Device status (unsigned, broker-reported)",
     "format": "{{msg.payload}}",
     "layout": "row-spread",
     "style": false,
@@ -455,7 +455,7 @@
     "confirmText": "Confirm",
     "raw": false,
     "className": "",
-    "name": "Offline alert (stays until dismissed)",
+    "name": "Alerts (stay until dismissed)",
     "x": 680,
     "y": 340,
     "wires": [
@@ -477,6 +477,160 @@
     "statusType": "auto",
     "x": 650,
     "y": 400,
+    "wires": []
+  },
+  {
+    "id": "a5f0c1d2e3b40120",
+    "type": "function",
+    "z": "a5f0c1d2e3b40001",
+    "name": "stash telemetry (exact bytes)",
+    "func": "// Keep the EXACT bytes of each telemetry message until its signature arrives.\n// (The signature covers the raw text, so it must not be re-serialised.)\nconst raw = (typeof msg.payload === 'string') ? msg.payload : Buffer.from(msg.payload).toString('utf8');\nlet t;\ntry { t = JSON.parse(raw); } catch (e) { return null; }\nif (!t || typeof t.seq !== 'number') return null;\n\nconst pending = flow.get('pending') || {};\nconst now = Date.now();\npending[t.seq + ':' + t.ts] = { raw: raw, at: now };\nfor (const k of Object.keys(pending)) {\n  if (now - pending[k].at > 30000) delete pending[k];   // forget anything unsigned after 30 s\n}\nflow.set('pending', pending);\nreturn null;   // nothing is trusted yet: only a verified signature releases a reading\n",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 400,
+    "y": 480,
+    "wires": [
+      []
+    ]
+  },
+  {
+    "id": "a5f0c1d2e3b40121",
+    "type": "mqtt in",
+    "z": "a5f0c1d2e3b40001",
+    "name": "telemetry signature",
+    "topic": "iot/T23/telemetry/sig",
+    "qos": "1",
+    "datatype": "utf8",
+    "broker": "a5f0c1d2e3b40020",
+    "nl": false,
+    "rap": true,
+    "rh": 0,
+    "inputs": 0,
+    "x": 150,
+    "y": 540,
+    "wires": [
+      [
+        "a5f0c1d2e3b40122"
+      ]
+    ]
+  },
+  {
+    "id": "a5f0c1d2e3b40122",
+    "type": "function",
+    "z": "a5f0c1d2e3b40001",
+    "name": "verify ES256 signature",
+    "func": "// Verify the ES256 signature on each telemetry message (signed by the ATECC608A in the device).\n// Output 1: the VERIFIED reading (parsed JSON object).   Output 2: a security alert (text).\nconst MAX_AGE_S = 60;   // reject readings whose device timestamp is further than this from now\n\nfunction alertMsg(text) { return [null, { payload: 'SECURITY: ' + text }]; }\n\nlet s;\ntry { s = JSON.parse(String(msg.payload)); } catch (e) { return alertMsg('unparseable message on the signature topic'); }\nif (!s || s.alg !== 'ES256' || typeof s.sig !== 'string' || !/^[0-9a-f]{128}$/i.test(s.sig)) {\n  return alertMsg('malformed signature message');\n}\n\nconst pubHex = flow.get('pubkey');\nif (!pubHex) return alertMsg('signature received but no device public key is known yet');\n\n// Find the telemetry this signature belongs to (one-shot: it cannot be matched twice).\nconst pending = flow.get('pending') || {};\nconst k = s.seq + ':' + s.ts;\nconst entry = pending[k];\nif (!entry) return alertMsg('signature for seq ' + s.seq + ' has no matching telemetry (forged or out of order)');\ndelete pending[k];\nflow.set('pending', pending);\n\n// Public key X||Y (64 raw bytes) -> P-256 key. Signature r||s is checked over SHA-256(payload bytes).\nconst pub = Buffer.from(pubHex, 'hex');\nlet ok = false;\ntry {\n  const key = crypto.createPublicKey({\n    key: { kty: 'EC', crv: 'P-256',\n           x: pub.subarray(0, 32).toString('base64url'),\n           y: pub.subarray(32).toString('base64url') },\n    format: 'jwk'\n  });\n  ok = crypto.verify('sha256', Buffer.from(entry.raw, 'utf8'),\n                     { key: key, dsaEncoding: 'ieee-p1363' }, Buffer.from(s.sig, 'hex'));\n} catch (e) { ok = false; }\nif (!ok) return alertMsg('INVALID signature for seq ' + s.seq + ' (forged or corrupted reading rejected)');\n\n// The signature is good, so the timestamp inside it is the device's own.\nconst t = JSON.parse(entry.raw);\nconst ageS = Math.abs(Date.now() / 1000 - t.ts);\nif (typeof t.ts !== 'number' || ageS > MAX_AGE_S) {\n  return alertMsg('stale or replayed reading rejected (timestamp is ' + Math.round(ageS) + ' s off)');\n}\n\n// Replay protection: time must move forward (seq restarts at 1 after a reboot, so ts decides).\nconst last = flow.get('last') || { ts: 0, seq: -1 };\nif (t.ts < last.ts || (t.ts === last.ts && t.seq <= last.seq)) {\n  return alertMsg('replayed or out-of-order reading rejected (seq ' + t.seq + ')');\n}\nif (last.seq >= 0 && t.seq > last.seq + 1) {\n  node.warn('seq gap: ' + (t.seq - last.seq - 1) + ' message(s) lost before seq ' + t.seq);\n}\nflow.set('last', { ts: t.ts, seq: t.seq });\n\nreturn [{ payload: t, topic: 'verified' }, null];\n",
+    "outputs": 2,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [
+      {
+        "var": "crypto",
+        "module": "crypto"
+      }
+    ],
+    "x": 400,
+    "y": 540,
+    "wires": [
+      [
+        "a5f0c1d2e3b40111",
+        "a5f0c1d2e3b40125"
+      ],
+      [
+        "a5f0c1d2e3b4010d",
+        "a5f0c1d2e3b40126"
+      ]
+    ]
+  },
+  {
+    "id": "a5f0c1d2e3b40123",
+    "type": "mqtt in",
+    "z": "a5f0c1d2e3b40001",
+    "name": "device public key",
+    "topic": "iot/T23/pubkey",
+    "qos": "1",
+    "datatype": "utf8",
+    "broker": "a5f0c1d2e3b40020",
+    "nl": false,
+    "rap": true,
+    "rh": 0,
+    "inputs": 0,
+    "x": 150,
+    "y": 620,
+    "wires": [
+      [
+        "a5f0c1d2e3b40124"
+      ]
+    ]
+  },
+  {
+    "id": "a5f0c1d2e3b40124",
+    "type": "function",
+    "z": "a5f0c1d2e3b40001",
+    "name": "pin device public key",
+    "func": "// Device public key, retained on iot/T23/pubkey. Anyone who can publish there could swap in\n// their own key and then sign forgeries, so the broker is NOT trusted blindly:\n//  - if a key is pinned (see On Start), anything else is rejected;\n//  - otherwise the first key seen is kept (trust on first use) and later changes are refused.\nconst hex = String(msg.payload).trim().toLowerCase();\nif (!/^[0-9a-f]{128}$/.test(hex)) return { payload: 'SECURITY: malformed message on the public key topic' };\n\nconst pinned = context.get('pinned');\nconst current = flow.get('pubkey');\n\nif (pinned) {\n  if (hex !== pinned) return { payload: 'SECURITY: the public key on the broker does NOT match the pinned key (possible attack). Keeping the pinned key.' };\n  return null;\n}\nif (!current) {\n  flow.set('pubkey', hex);\n  node.warn('Device public key accepted on first use. Pin it in this node (On Start) to be safe: ' + hex);\n  return null;\n}\nif (hex !== current) return { payload: 'SECURITY: the device public key on the broker CHANGED. Keeping the previous key.' };\nreturn null;\n",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "// Paste the 128-hex-character public key printed by the device (boot log or PUBKEY command)\n// between the quotes to PIN it. Pinned = a key published on the broker can never replace it.\nconst PINNED = '';\ncontext.set('pinned', PINNED.trim().toLowerCase());\nif (PINNED.trim()) flow.set('pubkey', PINNED.trim().toLowerCase());\n",
+    "finalize": "",
+    "libs": [],
+    "x": 400,
+    "y": 620,
+    "wires": [
+      [
+        "a5f0c1d2e3b4010d",
+        "a5f0c1d2e3b40126"
+      ]
+    ]
+  },
+  {
+    "id": "a5f0c1d2e3b40125",
+    "type": "trigger",
+    "z": "a5f0c1d2e3b40001",
+    "name": "no verified data for 15 s",
+    "op1": "",
+    "op2": "SECURITY: no VERIFIED telemetry for 15 s (device offline, or the data is not authentic)",
+    "op1type": "nul",
+    "op2type": "str",
+    "duration": "15",
+    "extend": true,
+    "overrideDelay": false,
+    "units": "s",
+    "reset": "",
+    "bytopic": "all",
+    "topic": "topic",
+    "outputs": 1,
+    "x": 680,
+    "y": 580,
+    "wires": [
+      [
+        "a5f0c1d2e3b4010d",
+        "a5f0c1d2e3b40126"
+      ]
+    ]
+  },
+  {
+    "id": "a5f0c1d2e3b40126",
+    "type": "debug",
+    "z": "a5f0c1d2e3b40001",
+    "name": "security events",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto",
+    "x": 680,
+    "y": 640,
     "wires": []
   }
 ]

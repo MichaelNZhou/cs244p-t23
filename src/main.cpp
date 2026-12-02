@@ -6,9 +6,12 @@
 #include <Preferences.h>
 #include <Wire.h>
 #include <HX711.h>          // "HX711 Arduino Library" by Bogdan Necula (bogde)
+#include <SparkFun_ATECCX08a_Arduino_Library.h>   // ATECC608A secure element (device key in slot 0)
+#include <mbedtls/md.h>                           // SHA-256 of each payload before the chip signs it
 #include "iot_common.h"
 #include "iot_display.h"
 #include "iot_provision.h"
+#include "iot_ca_certs.h"   // BROKER_CA_PEM (the broker's root CA) and WRONG_CA_PEM (for the CA WRONG test)
 
 // HX711 load cell over MQTT/TLS: cloud communication.
 // Pipeline:
@@ -17,13 +20,27 @@
 //                              Node-RED on your laptop  <-----------+  (subscribes to iot/<TEAM_ID>/#)
 //
 // Topics:
-//   iot/T23/telemetry  JSON, every PERIOD_MS, QoS 0, not retained
-//   iot/T23/status     "online" / "offline", retained. "offline" is the Last Will.
+//   iot/T23/telemetry      JSON incl. a timestamp "ts", every PERIOD_MS, QoS 0, not retained.
+//                          These exact bytes are what gets signed.
+//   iot/T23/telemetry/sig  {"seq":42,"ts":1764000000,"alg":"ES256","sig":"<128 hex = r||s>"}
+//   iot/T23/pubkey         <128 hex = X||Y>, retained: P-256 public key of ATECC608A slot 0
+//   iot/T23/status         "online" / "offline", retained. "offline" is the Last Will.
+//                          NOT authenticated (the broker publishes the Will): judge liveness by
+//                          the signed telemetry instead.
+//
+// Signing: every reading is hashed (SHA-256) and signed by the private key inside the ATECC608A,
+// which never leaves the chip. The subscriber verifies the signature with the public key and
+// rejects forged, replayed or stale readings (the timestamp is inside the signed bytes, so it
+// needs the NTP clock). The code only READS the chip's configuration and never locks anything:
+// a chip that is not provisioned is reported, not "fixed" (ask a TA).
 //
 // Secrets (Wi-Fi password, MQTT password) are stored in NVS via Preferences, not in this file.
 //
 // Serial commands at startup:  PROVISION (re-enter credentials), FORGET (erase them)
-// Serial commands while running: HELP, STATUS, PUB, TARE, CAL <weight>, PROVISION, FORGET
+// Serial commands while running: HELP, STATUS, PUB, TARE, CAL <weight>, CA GOOD, CA WRONG, PUBKEY, PROVISION, FORGET
+//
+// TLS: the broker certificate is VERIFIED against a root CA (net.setCACert). "CA WRONG" loads a
+// wrong CA on purpose: the handshake must fail, which proves verification is really on.
 //
 // Calibrating the load cell:
 //   1. Remove everything from the scale and type TARE.
@@ -42,6 +59,7 @@ constexpr uint16_t MQTT_KEEPALIVE_S = 15;
 constexpr uint32_t WIFI_RETRY_MS    = 20000;
 constexpr uint32_t BACKOFF_START_MS = 1000;
 constexpr uint32_t BACKOFF_MAX_MS   = 30000;
+constexpr uint32_t CLOCK_WAIT_MS    = 20000;   // how long to wait for NTP before trying TLS anyway
 
 // Publish period: a weight can change quickly (someone puts an item on the scale), so we use
 // 2 s. That is 43,200 messages/day; the HX711 itself samples at 10 SPS, so faster than ~1 s
@@ -62,8 +80,12 @@ constexpr const char* NVS_NAMESPACE = "iot-hx711";
 WiFiClientSecure net;
 PubSubClient mqtt(net);
 
+bool useWrongCa = false;       // "CA WRONG" demo: verification must make the handshake fail
+
 const String TOPIC_TELEMETRY = String("iot/") + TEAM_ID + "/telemetry";
 const String TOPIC_STATUS    = String("iot/") + TEAM_ID + "/status";
+const String TOPIC_SIG       = String("iot/") + TEAM_ID + "/telemetry/sig";
+const String TOPIC_PUBKEY    = String("iot/") + TEAM_ID + "/pubkey";
 String clientId;
 
 HX711 scale;
@@ -77,6 +99,21 @@ uint32_t backoffMs   = BACKOFF_START_MS;
 uint32_t lastMqttTry = 0;
 uint32_t seqNo       = 0;
 uint32_t pubOk = 0, pubFail = 0, reconnects = 0;
+
+ATECCX08A atecc;
+bool eccSigning = false;       // true only if the chip is provisioned (locked) and we read its key
+uint8_t devicePubKey[64];      // X||Y of the slot 0 key
+uint32_t sigOk = 0, sigFail = 0;
+
+// Bytes -> lowercase hex. out needs 2*len+1 chars.
+void toHex(const uint8_t* data, size_t len, char* out) {
+  static const char* digits = "0123456789abcdef";
+  for (size_t i = 0; i < len; i++) {
+    out[2 * i]     = digits[data[i] >> 4];
+    out[2 * i + 1] = digits[data[i] & 0x0F];
+  }
+  out[2 * len] = '\0';
+}
 
 // ============================================================================================
 // Credentials in NVS
@@ -198,10 +235,16 @@ void doCalibrate(float knownWeight) {
 // ============================================================================================
 
 void configureMqtt() {
-  // WARNING: setInsecure() encrypts the connection but does NOT verify the broker's
-  // certificate, so a man-in-the-middle could impersonate the broker. Fine for a lab,
-  // not for production (use net.setCACert() with the real root CA there).
-  net.setInsecure();
+  // Verify the broker: the ESP32 checks the certificate chain up to this root CA AND that the
+  // certificate name matches creds.mqttHost. If either check fails, the handshake fails.
+  // Certificate dates are checked too, so the clock must be set first (see maintainMqtt).
+  if (useWrongCa) {
+    net.setCACert(WRONG_CA_PEM);
+    Serial.println("TLS: using the WRONG CA (demo, the handshake must fail)");
+  } else {
+    net.setCACert(BROKER_CA_PEM);
+    Serial.println("TLS: using the broker root CA (iot_ca_certs.h)");
+  }
   mqtt.setServer(creds.mqttHost.c_str(), MQTT_PORT);
   mqtt.setKeepAlive(MQTT_KEEPALIVE_S);
   mqtt.setSocketTimeout(5);
@@ -212,7 +255,7 @@ const char* mqttStateText(int s) {
   switch (s) {
     case MQTT_CONNECTION_TIMEOUT:      return "-4 CONNECTION_TIMEOUT (no answer: host/port/firewall?)";
     case MQTT_CONNECTION_LOST:         return "-3 CONNECTION_LOST (network dropped)";
-    case MQTT_CONNECT_FAILED:          return "-2 CONNECT_FAILED (TCP/TLS failed: host name? Wi-Fi blocks 8883?)";
+    case MQTT_CONNECT_FAILED:          return "-2 CONNECT_FAILED (TCP/TLS failed: see the TLS error and diagnostics lines)";
     case MQTT_DISCONNECTED:            return "-1 DISCONNECTED";
     case MQTT_CONNECTED:               return "0 CONNECTED";
     case MQTT_CONNECT_BAD_PROTOCOL:    return "1 BAD_PROTOCOL";
@@ -222,6 +265,51 @@ const char* mqttStateText(int s) {
     case MQTT_CONNECT_UNAUTHORIZED:    return "5 UNAUTHORIZED (credential lacks permission)";
     default:                           return "unknown";
   }
+}
+
+// Called after a failed connect with state -2 (TCP/TLS never completed). Tells you WHICH step
+// failed: DNS, the TCP connection, or the TLS handshake. Costs one extra attempt per failure,
+// which the reconnect backoff already spaces out.
+void diagnoseConnection() {
+  Serial.println("--- connection diagnostics ---");
+  Serial.print("  IP "); Serial.print(WiFi.localIP());
+  Serial.print("  gateway "); Serial.print(WiFi.gatewayIP());
+  Serial.print("  DNS "); Serial.println(WiFi.dnsIP());
+  Serial.print("  free heap "); Serial.print(ESP.getFreeHeap());
+  Serial.print(" bytes, CPU "); Serial.print(getCpuFrequencyMhz()); Serial.println(" MHz");
+  Serial.print("  host \""); Serial.print(creds.mqttHost); Serial.println("\"");   // quotes reveal stray spaces
+
+  IPAddress ip;
+  if (!WiFi.hostByName(creds.mqttHost.c_str(), ip)) {
+    Serial.println("  DNS: lookup FAILED -> wrong host name, or DNS is blocked on this network");
+    IPAddress ip2;
+    if (WiFi.hostByName("example.com", ip2)) {
+      Serial.println("  DNS: example.com resolves -> the network's DNS works, so THIS host name is wrong or unknown");
+    } else {
+      Serial.println("  DNS: example.com ALSO fails -> no working DNS/internet on this network (captive portal? hotspot data off?)");
+    }
+    Serial.println("------------------------------");
+    return;
+  }
+  Serial.print("  DNS: "); Serial.print(creds.mqttHost); Serial.print(" -> "); Serial.println(ip);
+
+  uint32_t t0 = millis();
+  bool ok = net.connect(creds.mqttHost.c_str(), MQTT_PORT);   // use the name, not the IP, so SNI is sent
+  uint32_t dt = millis() - t0;
+  if (ok) {
+    Serial.print("  TCP+TLS OK in "); Serial.print(dt);
+    Serial.println(" ms -> network and TLS are fine; look at the broker side");
+    net.stop();
+  } else {
+    char err[100] = "";
+    int e = net.lastError(err, sizeof err);
+    Serial.print("  TCP/TLS FAILED after "); Serial.print(dt); Serial.print(" ms, error ");
+    Serial.print(e); Serial.print(" "); Serial.println(err);
+    Serial.println("  fast failure + socket error -> port 8883 blocked / captive portal; try a phone hotspot");
+    Serial.println("  slow failure (~5 s or more)  -> timeout: firewall dropping packets");
+    Serial.println("  handshake/cert error          -> TLS problem (CA, clock, or CPU speed)");
+  }
+  Serial.println("------------------------------");
 }
 
 bool mqttConnect() {
@@ -235,10 +323,24 @@ bool mqttConnect() {
   // Connect with a Last Will ("offline", QoS 1, retained), then announce "online".
   if (!mqtt.connect(clientId.c_str(), creds.mqttUser.c_str(), creds.mqttPass.c_str(),
                     TOPIC_STATUS.c_str(), 1, true, "offline")) {
+    // Why did TLS fail? With the wrong CA or a bad clock this prints an X509 verification error.
+    char err[128];
+    int code = net.lastError(err, sizeof err);
+    if (code != 0) {
+      Serial.print("TLS error ");
+      Serial.print(code);
+      Serial.print(": ");
+      Serial.println(err);
+    }
     return false;
   }
 
   mqtt.publish(TOPIC_STATUS.c_str(), "online", true);
+  if (eccSigning) {
+    char hex[129];
+    toHex(devicePubKey, 64, hex);
+    mqtt.publish(TOPIC_PUBKEY.c_str(), hex, true);   // retained, so a verifier can find it
+  }
   return true;
 }
 
@@ -258,28 +360,111 @@ void maintainWiFi() {
   }
 }
 
+// Certificate validation needs the date. SNTP is started in setup(); wait for it here.
+bool clockValid() { return time(nullptr) > 1700000000; }   // later than Nov 2023
+
 void maintainMqtt() {
   if (WiFi.status() != WL_CONNECTED || mqtt.connected()) return;
+
+  if (!clockValid()) {
+    static uint32_t waitStart = 0;
+    static bool warned = false;
+    if (waitStart == 0) {
+      waitStart = millis();
+      Serial.println("Clock: waiting for NTP before connecting (needed to check the certificate dates)...");
+    }
+    if (millis() - waitStart < CLOCK_WAIT_MS) return;
+    if (!warned) {
+      warned = true;
+      Serial.println("Clock: NTP not available (UDP 123 blocked?), trying anyway: the TLS handshake will probably fail");
+    }
+  }
 
   if (millis() - lastMqttTry < backoffMs) return;   // not time yet, do NOT block
   lastMqttTry = millis();
 
   if (mqttConnect()) {
-    Serial.println("MQTT: connected");
+    Serial.println("MQTT: connected over TLS, broker certificate verified");
     backoffMs = BACKOFF_START_MS;
     reconnects++;
   } else {
     Serial.print("MQTT: failed, state ");
     Serial.println(mqttStateText(mqtt.state()));
+    if (mqtt.state() == MQTT_CONNECT_FAILED) diagnoseConnection();
     backoffMs = min(backoffMs * 2, BACKOFF_MAX_MS) + (millis() % 500);
   }
 }
 
-// Read the load cell and publish one JSON message. Returns true if PubSubClient accepted it.
-// Example payload:
-//   {"seq":42,"weight":501.37,"raw":-123456,"rssi":-61,"uptime_s":420}
+// ============================================================================================
+// Device key on the ATECC608A (read-only use: never write the config zone, never lock anything)
+// ============================================================================================
+
+void initSecureElement() {
+  if (!atecc.begin(IoTPins::ATECC608A_ADDR, Wire, Serial)) {
+    Serial.println("ATECC608A not found at 0x60 (check the Qwiic cable). Readings will NOT be signed.");
+    return;
+  }
+
+  // A READ of the configuration zone: it changes nothing.
+  // NEVER call writeConfigSparkFun(), lockConfig(), lockDataAndOTP(), lockDataSlot0(), lock() or
+  // createNewKeyPair() here: locking is permanent and the kit is reused.
+  if (!atecc.readConfigZone(false)) {
+    Serial.println("ATECC608A: could not read the configuration zone. Readings will NOT be signed.");
+    return;
+  }
+
+  char sn[2 * SERIAL_NUMBER_SIZE + 1];
+  toHex(atecc.serialNumber, SERIAL_NUMBER_SIZE, sn);
+  Serial.print("ATECC608A serial number: "); Serial.println(sn);
+  Serial.print("  config locked: ");    Serial.println(atecc.configLockStatus ? "yes" : "NO");
+  Serial.print("  data/OTP locked: ");  Serial.println(atecc.dataOTPLockStatus ? "yes" : "NO");
+  Serial.print("  slot 0 locked: ");    Serial.println(atecc.slot0LockStatus ? "yes" : "NO");
+
+  if (!atecc.configLockStatus || !atecc.dataOTPLockStatus) {
+    Serial.println("ATECC608A NOT PROVISIONED — ask a TA (do not lock it yourself). Readings will NOT be signed.");
+    return;
+  }
+
+  // Computes the public half of the slot 0 key; the private key never leaves the chip.
+  if (!atecc.generatePublicKey(0, false)) {
+    Serial.println("ATECC608A: could not read the slot 0 public key. Readings will NOT be signed.");
+    return;
+  }
+  memcpy(devicePubKey, atecc.publicKey64Bytes, sizeof(devicePubKey));
+
+  char hex[129];
+  toHex(devicePubKey, sizeof(devicePubKey), hex);
+  Serial.print("ATECC608A public key (X||Y), pin this in Node-RED: "); Serial.println(hex);
+  eccSigning = true;
+}
+
+// Sign the exact payload bytes (SHA-256, then ECDSA P-256 inside the chip). sigHex needs 129 chars.
+// The 64-byte signature is r||s. Returns false on any error.
+bool signPayload(const char* payload, char* sigHex) {
+  uint8_t digest[32];
+  if (mbedtls_md(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256),
+                 (const unsigned char*)payload, strlen(payload), digest) != 0) {
+    return false;
+  }
+  if (!atecc.createSignature(digest, 0)) return false;
+  toHex(atecc.signature, 64, sigHex);
+  return true;
+}
+
+// ============================================================================================
+// Telemetry
+// ============================================================================================
+
+// Read the load cell and publish one JSON message, then a separate signature message for it.
+// Example payload (these exact bytes are what gets signed):
+//   {"seq":42,"ts":1764000000,"weight":501.37,"raw":-123456,"rssi":-61,"uptime_s":420}
+// Returns true if PubSubClient accepted the telemetry message.
 bool publishTelemetry() {
   if (!mqtt.connected()) return false;
+  if (!clockValid()) {   // the timestamp is part of the signed data: never publish a wrong one
+    Serial.println("ERR clock not set yet (NTP): not publishing");
+    return false;
+  }
 
   char raw[16] = "null", weight[16] = "null";   // JSON null if the HX711 is missing/not ready
   if (scaleOk && scale.wait_ready_timeout(300)) {
@@ -289,15 +474,34 @@ bool publishTelemetry() {
     snprintf(weight, sizeof weight, "%.2f", w);
   }
 
+  const unsigned long seq = ++seqNo;
+  const unsigned long ts  = (unsigned long)time(nullptr);   // UTC seconds, from NTP
+
   char buf[192];
   int n = snprintf(buf, sizeof buf,
-                   "{\"seq\":%lu,\"weight\":%s,\"raw\":%s,\"rssi\":%d,\"uptime_s\":%lu}",
-                   (unsigned long)(++seqNo), weight, raw,
-                   (int)WiFi.RSSI(), (unsigned long)(millis() / 1000));
+                   "{\"seq\":%lu,\"ts\":%lu,\"weight\":%s,\"raw\":%s,\"rssi\":%d,\"uptime_s\":%lu}",
+                   seq, ts, weight, raw, (int)WiFi.RSSI(), (unsigned long)(millis() / 1000));
   if (n < 0 || n >= (int)sizeof buf) return false;
 
+  bool ok = mqtt.publish(TOPIC_TELEMETRY.c_str(), buf, false);
+  Serial.print(ok ? "PUB " : "PUB FAILED ");
+  Serial.print(eccSigning ? "" : "(UNSIGNED) ");
   Serial.println(buf);
-  return mqtt.publish(TOPIC_TELEMETRY.c_str(), buf, false);
+
+  if (ok && eccSigning) {
+    char sigHex[129];
+    if (signPayload(buf, sigHex)) {
+      char sigMsg[256];
+      snprintf(sigMsg, sizeof sigMsg, "{\"seq\":%lu,\"ts\":%lu,\"alg\":\"ES256\",\"sig\":\"%s\"}",
+               seq, ts, sigHex);
+      mqtt.publish(TOPIC_SIG.c_str(), sigMsg, false);
+      sigOk++;
+    } else {
+      Serial.println("SIG FAILED (ATECC608A did not sign)");
+      sigFail++;
+    }
+  }
+  return ok;
 }
 
 // ============================================================================================
@@ -305,7 +509,7 @@ bool publishTelemetry() {
 // ============================================================================================
 
 void printHelp() {
-  Serial.println("Commands: HELP | STATUS | PUB (publish now) | TARE | CAL <weight> | PROVISION | FORGET");
+  Serial.println("Commands: HELP | STATUS | PUB (publish now) | TARE | CAL <weight> | CA GOOD | CA WRONG | PUBKEY | PROVISION | FORGET");
 }
 
 void printStatus() {
@@ -313,6 +517,10 @@ void printStatus() {
   printCredentials();
   Serial.print("  Wi-Fi: "); Serial.println(WiFi.status() == WL_CONNECTED ? "connected" : "down");
   Serial.print("  MQTT : "); Serial.println(mqttStateText(mqtt.state()));
+  Serial.print("  TLS CA: "); Serial.println(useWrongCa ? "WRONG CA (demo)" : "broker root CA");
+  Serial.print("  clock : "); Serial.println(clockValid() ? "set (NTP)" : "NOT set");
+  Serial.print("  signing: "); Serial.println(eccSigning ? "ATECC608A slot 0 (ES256)" : "OFF: readings are UNSIGNED");
+  Serial.print("  signed ok/failed: "); Serial.print(sigOk); Serial.print("/"); Serial.println(sigFail);
   Serial.print("  HX711: "); Serial.print(scaleOk ? "OK, factor " : "not found");
   if (scaleOk) Serial.print(scale.get_scale(), 4);
   Serial.println();
@@ -335,6 +543,23 @@ void handleCommand(String line) {
   if (line == "HELP")   { printHelp(); return; }
   if (line == "STATUS") { printStatus(); return; }
   if (line == "TARE")   { doTare(); return; }
+  if (line == "PUBKEY") {
+    if (!eccSigning) { Serial.println("ERR no device key (chip missing or not provisioned)"); return; }
+    char hex[129];
+    toHex(devicePubKey, sizeof(devicePubKey), hex);
+    Serial.println(hex);
+    return;
+  }
+  if (line == "CA WRONG" || line == "CA GOOD") {
+    useWrongCa = (line == "CA WRONG");
+    goOfflineCleanly();
+    net.stop();
+    configureMqtt();
+    backoffMs = BACKOFF_START_MS;
+    lastMqttTry = millis() - backoffMs;   // try again right away
+    Serial.println("OK reconnecting with the selected CA");
+    return;
+  }
   if (line.startsWith("CAL")) { doCalibrate(line.substring(3).toFloat()); return; }
   if (line == "PUB") {
     if (!mqtt.connected()) { Serial.println("ERR not connected to the broker"); return; }
@@ -372,6 +597,7 @@ void setup() {
   iotInitI2C();
   iotInitSPI();
   iotInitDisplay();
+  initSecureElement();   // I2C stays at the default 100 kHz: the ATECC608A wake-up pulse relies on it
 
   uint64_t chip = ESP.getEfuseMac();
   char idbuf[32];
@@ -397,6 +623,7 @@ void setup() {
   initScale();   // keep the scale empty while this runs: it tares
 
   WiFi.mode(WIFI_STA);
+  configTime(0, 0, "pool.ntp.org", "time.nist.gov");   // UTC; needed to validate certificate dates
   configureMqtt();
   printHelp();
 }
