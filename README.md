@@ -1,162 +1,188 @@
-# ESP32 HX711 Load Cell → MQTT → Node-RED Dashboard
+# HX711 Cloud Scale (Team T23)
 
-An ESP32 reads a load cell through an HX711 amplifier and publishes the weight to a cloud MQTT broker over TLS. A Node-RED flow subscribes to the data, shows it on a live dashboard (gauge and history chart), and publishes an alert to the broker when the weight changes suddenly.
+An ESP32 reads a load cell (HX711), signs every reading with a hardware secure element (ATECC608A), and publishes it over MQTT/TLS to a HiveMQ Cloud broker. A Node-RED flow on your laptop verifies each signature, rejects forged, replayed or stale readings, and only then shows the data on a dashboard. Alerts raised by the flow are sent back to the device and displayed on its OLED.
 
 ```
-Load cell → HX711 → ESP32 ──(Wi-Fi, TLS, MQTT :8883)──► MQTT broker
-                                                            │
-                         Node-RED ◄─────────────────────────┘
-                         ├─ dashboard: weight gauge + chart + device status
-                         └─ sudden-change alert ──► iot/<TEAM_ID>/alert (retained)
+HX711 load cell --> ESP32 --(Wi-Fi, TLS, MQTT, port 8883)--> HiveMQ Cloud broker
+                      |                                          |
+              LEDs + OLED + ATECC608A                  Node-RED (subscribes to iot/T23/#)
+                      ^                                          |
+                      +---------- iot/T23/alert -----------------+
 ```
 
 ## Features
 
-- Weight readings from an HX711, published as JSON every 2 s
-- Serial `TARE` and `CAL <weight>` commands; the calibration factor is saved to flash
-- Wi-Fi and MQTT credentials entered once over Serial and stored in NVS, never in the source
-- MQTT over TLS with a Last Will, so the dashboard shows when the device goes offline
-- Automatic Wi-Fi and MQTT reconnection with exponential backoff
-- Node-RED dashboard with a weight gauge, a history chart and device status
-- Sudden-weight-change detection that publishes a retained alert message
-
-## Repository contents
-
-| File | Purpose |
-|------|---------|
-| `main.cpp` (`main_hx711.cpp`) | ESP32 firmware |
-| `flows_hx711.json` | Node-RED flow and dashboard (import into Node-RED) |
-| `iot_common.h`, `iot_display.h`, `iot_provision.h` | Helper headers the firmware includes (serial setup, display and provisioning helpers). They must be in your project. |
+- **Weight measurement** with an HX711, tared at boot, calibration stored in NVS.
+- **Signed telemetry**: each reading is hashed (SHA-256) and signed with ECDSA P-256 by the private key in slot 0 of the ATECC608A. The key never leaves the chip.
+- **Verification in Node-RED**: signature check, freshness check, replay protection, public-key pinning.
+- **TLS with certificate verification** against the broker's root CA, including hostname and validity dates (the clock is set via NTP first).
+- **Status LEDs** (green/orange/red) that use the same bands as the dashboard gauge.
+- **OLED**: current weight, the last 5 readings (newest on top, with age), MQTT state, and the latest alert.
+- **Dashboard alerts** (also sent to the OLED): weight change, device offline/online, security problems, and no verified data.
+- **Secrets in NVS**, not in source code. Wi-Fi and MQTT credentials are entered over the serial console.
 
 ## Hardware
 
-- ESP32 development board
-- HX711 load cell amplifier module
-- Load cell (4-wire)
-- Display used by the `iot_display.h` helpers
+| Part | Connection |
+|---|---|
+| HX711 DOUT | GPIO 32 |
+| HX711 SCK | GPIO 33 |
+| Red LED (LED_1) | GPIO 2 |
+| Yellow/orange LED (LED_2) | GPIO 4 |
+| Green LED (LED_3) | GPIO 15 |
+| OLED CS | GPIO 5 |
+| OLED DC | GPIO 16 |
+| OLED RST | GPIO 17 |
+| SPI SCK (shared VSPI bus) | GPIO 18 |
+| SPI MOSI (shared VSPI bus) | GPIO 23 |
+| SPI MISO (not used by the OLED) | GPIO 19 |
+| I2C SDA | GPIO 21 |
+| I2C SCL | GPIO 22 |
+| ATECC608A (Qwiic, I2C) | address 0x60 |
 
-### Wiring
+Pin numbers come from the kit's pin map (`IoTPins` in `iot_common.h`), for the ESP32 DevKit V1 (ESP32-WROOM-32). The LED pins and the HX711 pins are defined in `main.cpp`.
 
-| HX711 | ESP32 |
-|-------|-------|
-| VCC | 3V3 |
-| GND | GND |
-| DT (DOUT) | GPIO 16 |
-| SCK | GPIO 4 |
+The HX711 pins were moved from GPIO 16 (OLED DC) and GPIO 4 (now the yellow LED) to avoid conflicts.
 
-Power the HX711 from **3.3 V**, not 5 V, so its data output is safe for the ESP32's pins.
+**Pins used by other kit parts.** GPIO 32 and 33 are `BUTTON_1` and `BUTTON_2` in the kit pin map, so the HX711 takes over those pins. This firmware does not use the buttons, but do not wire or enable them while the HX711 is connected. The buzzer (27), potentiometer (34), servo (13), MPU6050 interrupt (35) and LoRa pins (14, 25, 26) are unused here.
 
-Load cell to HX711, typical wire colors (check your cell's datasheet):
-
-| Load cell | HX711 |
-|-----------|-------|
-| Red | E+ |
-| Black | E- |
-| White | A- |
-| Green | A+ |
-
-To use different pins, change `HX711_DOUT_PIN` and `HX711_SCK_PIN` at the top of the firmware.
+The CPU is lowered to 80 MHz in `setup()` because the HX711 library's bit-banged clock is too fast at 240 MHz. Wi-Fi works fine at 80 MHz.
 
 ## Software requirements
 
-- Arduino IDE or PlatformIO with ESP32 board support
-- Libraries:
-  - **HX711 Arduino Library** by Bogdan Necula (bogde)
-  - **PubSubClient**
-  - Any libraries required by your `iot_display.h` helper
-- An MQTT broker with TLS on port 8883 (for example HiveMQ Cloud or EMQX) and a username and password
-- Node-RED with the Dashboard 2 package (`@flowfuse/node-red-dashboard`) for the dashboard
+**Firmware** (Arduino / PlatformIO, ESP32):
 
-The values are saved in the board's NVS flash.
+- `PubSubClient`
+- `HX711 Arduino Library` by Bogdan Necula (bogde)
+- `SparkFun ATECCX08a Arduino Library`
+- Project headers: `iot_common.h`, `iot_display.h`, `iot_provision.h`, `iot_ca_certs.h` (`BROKER_CA_PEM` and `WRONG_CA_PEM`)
 
-> The CPU is set to 80 MHz at startup. At 240 MHz the HX711 library's bit-banged clock is too fast and readings come out wrong.
+**Dashboard**:
 
-## Calibration
+- Node-RED with [Node-RED Dashboard 2.0](https://dashboard.flowfuse.com/) (`@flowfuse/node-red-dashboard`)
+- `functionExternalModules: true` in Node-RED's `settings.js`, because the verify node uses Node's built-in `crypto` module
+- A HiveMQ Cloud cluster with a username and password
 
-1. With the scale empty, type `TARE`.
-2. Place a known weight on the scale and type `CAL <weight>`, for example `CAL 500` for a 500 g weight.
-3. The factor is saved to NVS and reused after a reboot. Readings are then in the unit you calibrated with.
+## Setup
 
-Until you calibrate, the firmware uses a default factor of `-28`. A negative factor is normal if the raw value falls as weight increases.
+### 1. Firmware
 
-## Serial commands
+1. Set `TEAM_ID` in `main.cpp` (default `T23`).
+2. Make sure `iot_ca_certs.h` contains the broker's root CA.
+3. Build and flash, then open the Serial Monitor.
+4. Within 3 seconds of boot, type `PROVISION` to enter credentials (or `FORGET` to erase them). On first boot with no stored credentials, provisioning starts automatically. You will be asked for:
+   - Wi-Fi SSID and password
+   - MQTT host (HiveMQ cluster URL, e.g. `abc123.s1.eu.hivemq.cloud`)
+   - MQTT username and password
+5. Keep the scale **empty** during boot, since it tares at startup.
+6. Note the public key printed in the boot log (`ATECC608A public key (X||Y)`), or type `PUBKEY` at any time.
 
-| Command | Description |
-|---------|-------------|
-| `HELP` | List commands |
-| `STATUS` | Show Wi-Fi, MQTT, HX711 and publish statistics |
-| `PUB` | Publish a reading immediately |
-| `TARE` | Set the current load as zero |
-| `CAL <weight>` | Calibrate against a known weight |
-| `PROVISION` | Re-enter credentials and reboot |
-| `FORGET` | Erase stored settings and reboot |
+> The code only **reads** the ATECC608A configuration. It never writes or locks anything. If the chip reports "NOT PROVISIONED", the device keeps running but readings are **unsigned** (and the dashboard will not display them). Ask a TA to provision the chip; do not lock it yourself.
+
+### 2. Node-RED
+
+1. Import `flows.json`.
+2. Open the **HiveMQ Cloud** broker config node and set:
+   - Server: your cluster host (replace `YOUR-CLUSTER-ID.s1.eu.hivemq.cloud`)
+   - Port: `8883`, TLS enabled (server certificate verification is on)
+   - Security tab: your MQTT username and password
+3. If you changed `TEAM_ID`, update the topics (`iot/T23/...`) in the MQTT nodes.
+4. **Pin the device key** (recommended): open the `pin device public key` function node, go to the **On Start** tab, and paste the 128-hex-character public key into `PINNED`. Deploy.
+5. Open the dashboard at `http://localhost:1880/dashboard/hx711`.
+
+Without a pinned key, the flow trusts the first key it sees on `iot/T23/pubkey` (trust on first use) and raises an alert if it later changes.
 
 ## MQTT topics
 
 | Topic | Direction | Content |
-|-------|-----------|---------|
-| `iot/T23/telemetry` | device → broker | JSON reading, QoS 0, not retained |
-| `iot/T23/status` | device → broker | `online` / `offline`, retained. `offline` is the Last Will. |
-| `iot/T23/alert` | Node-RED → broker | JSON alert, QoS 1, retained |
+|---|---|---|
+| `iot/T23/telemetry` | device -> broker | JSON, every 2 s, QoS 0, not retained. These exact bytes are signed. |
+| `iot/T23/telemetry/sig` | device -> broker | `{"seq":42,"ts":1764000000,"alg":"ES256","sig":"<128 hex = r||s>"}` for every reading |
+| `iot/T23/pubkey` | device -> broker | 128 hex chars (X\|\|Y) of the slot 0 P-256 public key, retained |
+| `iot/T23/status` | device -> broker | `online` / `offline`, retained. `offline` is the Last Will. |
+| `iot/T23/alert` | Node-RED -> device | One line of plain text per alert, shown on the OLED |
 
-Telemetry payload:
-
-```json
-{"seq":42,"weight":501.37,"raw":-123456,"rssi":-61,"uptime_s":420}
-```
-
-- `seq` increments with each message, so gaps show lost messages.
-- `weight` and `raw` are `null` if the HX711 is not responding.
-
-Alert payload:
+Telemetry payload example:
 
 ```json
-{"type":"weight_change","direction":"increase","delta":79,"previous":101,"current":180,"time":"2026-11-25T00:57:53.602Z"}
+{"seq":42,"ts":1764000000,"weight":501.37,"raw":-123456,"rssi":-61,"uptime_s":420}
 ```
 
-## Node-RED dashboard
+`weight` and `raw` are `null` when the HX711 is not responding. `ts` is UTC seconds from NTP; the device refuses to publish until the clock is set.
 
-1. In Node-RED, install `@flowfuse/node-red-dashboard` from Manage palette.
-2. Import `flows_hx711.json` (Menu → Import).
-3. Open any MQTT node, edit the **HiveMQ Cloud** broker config, and set your host, port 8883, TLS enabled and your credentials.
-4. Change `T23` to your team ID in the two MQTT-in nodes and the MQTT-out alert node.
-5. Set the gauge minimum, maximum and color zones to match your load cell's capacity (default 0 to 1000 g).
-6. Deploy and open `http://localhost:1880/dashboard/hx711`.
+## How verification works
 
-The dashboard shows the device status, a weight gauge and a chart of the last hour.
+1. The flow stashes the **exact bytes** of each telemetry message (keyed by `seq:ts`, kept for 30 s). Nothing is trusted yet.
+2. When the matching signature message arrives, the flow checks that the signature is well-formed and that it has a public key.
+3. It verifies ES256 (ECDSA P-256 over SHA-256 of the stashed bytes, r||s encoding) against the pinned or first-seen key.
+4. **Freshness**: the signed timestamp must be within 60 s of the laptop's clock.
+5. **Replay protection**: time must move forward (`ts` decides, since `seq` restarts at 1 after a reboot). A gap in `seq` is logged as a warning.
+6. Only a reading that passes all checks reaches the gauge and chart.
 
-### Sudden-change alerts
+Security problems (invalid or malformed signature, missing telemetry, stale or replayed reading, changed or mismatched public key) raise a `SECURITY:` alert.
 
-The "sudden weight change" function compares each reading with the previous one. If the weight moves by `THRESHOLD_G` (default 50) or more, it publishes an alert to `iot/T23/alert`. `COOLDOWN_MS` (default 5000) limits how often alerts fire. Edit both constants in the function node. Because readings arrive about every 2 s, a slow ramp may not trigger an alert.
+## LEDs
 
-The alert is retained, so any client that subscribes later receives the most recent alert immediately. Publish an empty retained message to the topic to clear it.
+| LED | Weight |
+|---|---|
+| Green | 0 to 1000 g (also below 0) |
+| Orange (yellow LED) | above 1000 to 2500 g |
+| Red | above 2500 g |
 
-The flow also has an "offline detector" function that is currently a stub. It receives the `online` / `offline` status messages and is where you can add an offline alert.
+All LEDs are off if the HX711 is missing or LED mode is `OFF`. The bands match the dashboard gauge segments; keep them in sync if you change one.
 
-## Configuration summary
+## OLED
 
-| Setting | Where | Default |
-|---------|-------|---------|
-| Team ID | `TEAM_ID` in firmware, topics in Node-RED | `T23` |
-| HX711 pins | `HX711_DOUT_PIN`, `HX711_SCK_PIN` | 16, 4 |
-| Publish period | `PERIOD_MS` | 2000 ms |
-| MQTT keepalive | `MQTT_KEEPALIVE_S` | 15 s |
-| Default calibration factor | `DEFAULT_CAL_FACTOR` | -28 |
-| Alert threshold / cooldown | Node-RED function node | 50 / 5000 ms |
+- Header: current weight and `MQTT ok` / `MQTT --`
+- Five most recent readings, newest on top, with their age (`now`, `-3s`, ...)
+- Bottom two lines: the latest alert for 30 s; afterwards the LED colour and publish count
+
+## Dashboard and alerts
+
+The dashboard shows device status, a weight gauge (0 to 5000 g), a one-hour weight chart, and a scrolling alert list (newest first, last 100 kept).
+
+Alerts are raised for:
+
+| Alert | Trigger |
+|---|---|
+| Weight change | Reading moves by 100 g or more compared with the previous verified reading |
+| Device offline / back online | Change on `iot/T23/status` (Last Will) |
+| SECURITY: ... | Signature, key, staleness or replay problems |
+| SECURITY: no VERIFIED data for 15 s | No verified reading for 15 seconds |
+
+Every alert is also published on `iot/T23/alert` as one ASCII line prefixed with `HH:MM`, so it fits on the OLED.
+
+## Serial commands
+
+At startup (first 3 s): `PROVISION`, `FORGET`.
+
+While running:
+
+| Command | Action |
+|---|---|
+| `HELP` | List commands |
+| `STATUS` | Credentials (masked), Wi-Fi/MQTT/TLS/clock state, signing state, counters |
+| `PUB` | Take and publish a reading now |
+| `TARE` | Set the current load as zero |
+| `CAL <weight>` | Calibrate with a known weight in grams, saved to NVS |
+| `LED AUTO` / `LED OFF` | LEDs follow the weight / LEDs off |
+| `CA GOOD` / `CA WRONG` | Use the real broker CA / a wrong CA (the TLS handshake must fail) |
+| `PUBKEY` | Print the device public key |
+| `PROVISION` / `FORGET` | Re-enter or erase credentials (reboots) |
+
+### Calibrating the load cell
+
+1. Remove everything from the scale and type `TARE`.
+2. Place a known weight (e.g. 500 g) and type `CAL 500`.
+
+The factor is saved in NVS and overrides the default (`-28`).
 
 ## Troubleshooting
 
-| Symptom | Likely cause |
-|---------|--------------|
-| `HX711 not found` | Check DT and SCK wiring, 3V3 and GND |
-| Weights are wrong or noisy | Confirm the 80 MHz CPU setting is active, firmly mount the load cell, and recalibrate |
-| Weight is zero or negative with a load | Wrong calibration factor or swapped signal wires. Recalibrate with `CAL`. |
-| MQTT state `-2 CONNECT_FAILED` | Wrong host name, or the network blocks port 8883 |
-| MQTT state `4 BAD_CREDENTIALS` | Wrong MQTT username or password. Run `PROVISION`. |
-| MQTT state `5 UNAUTHORIZED` | The credential lacks permission for the topic |
-| No data on the dashboard | Check the team ID matches in firmware and Node-RED, and that the Node-RED broker node is connected |
-| Alerts never reach the broker | Your credential needs permission to publish `iot/T23/alert` |
-
-## Credits
-
-The HX711 calibration approach follows the tutorial at RandomNerdTutorials.com ("ESP32 load cell HX711").
+- **MQTT state -2 (CONNECT_FAILED)**: the firmware prints connection diagnostics (DNS, TCP/TLS timing, error code). A fast socket error usually means port 8883 is blocked or a captive portal is in the way; try a phone hotspot.
+- **TLS fails with a certificate error**: check that the clock is set (`STATUS` -> `clock`), that `BROKER_CA_PEM` is the right root CA, and that you are not on `CA WRONG`.
+- **State 4 / 5**: wrong MQTT username/password, or the credential lacks permission on the topics.
+- **Dashboard stays empty**: readings are shown only after verification. Check the debug sidebar for `SECURITY:` alerts, confirm the public key is pinned or accepted, and check that the device's `STATUS` shows `signing: ATECC608A slot 0 (ES256)`.
+- **"stale reading" alerts**: the laptop clock and the device's NTP clock differ by more than 60 s.
+- **"HX711 not found"**: check wiring (GPIO 32/33) and power; weight and raw will be `null` until it responds.
+- **Before returning the kit**: type `FORGET` to erase credentials from NVS.

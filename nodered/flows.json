@@ -4,7 +4,7 @@
     "type": "tab",
     "label": "HX711 cloud dashboard",
     "disabled": false,
-    "info": "Device -> MQTT broker (TLS, certificate verified by the device) -> this flow. Every reading is signed by the device's ATECC608A; this flow verifies the signature, checks freshness and replays, and only then shows it on the dashboard at http://localhost:1880/dashboard/hx711. Requires functionExternalModules: true in settings.js (the verify node uses the built-in crypto module)."
+    "info": "Device -> MQTT broker (TLS) -> this flow -> dashboard at http://localhost:1880/dashboard/hx711. Every reading is signed by the device's ATECC608A; this flow verifies the signature, checks freshness and replays, and only then shows it. Every alert (weight change >= 100 g, device offline/online, security/signature problems, no verified telemetry for 15 s) goes to the scrolling alert list AND is published as one text line on iot/T23/alert, which the device shows on its OLED. Requires functionExternalModules: true in settings.js (the verify node uses the built-in crypto module)."
   },
   {
     "id": "a5f0c1d2e3b40010",
@@ -110,6 +110,20 @@
     "groupType": "default"
   },
   {
+    "id": "a5f0c1d2e3b40015",
+    "type": "ui-group",
+    "name": "Alerts",
+    "page": "a5f0c1d2e3b40012",
+    "width": 12,
+    "height": 1,
+    "order": 3,
+    "showTitle": true,
+    "className": "",
+    "visible": "true",
+    "disabled": "false",
+    "groupType": "default"
+  },
+  {
     "id": "a5f0c1d2e3b40021",
     "type": "tls-config",
     "name": "Verify broker (system CAs)",
@@ -168,7 +182,7 @@
     "rap": true,
     "rh": 0,
     "inputs": 0,
-    "x": 150,
+    "x": 130,
     "y": 120,
     "wires": [
       [
@@ -190,8 +204,8 @@
     "targetType": "msg",
     "statusVal": "",
     "statusType": "auto",
-    "x": 370,
-    "y": 80,
+    "x": 380,
+    "y": 60,
     "wires": []
   },
   {
@@ -199,7 +213,7 @@
     "type": "function",
     "z": "a5f0c1d2e3b40001",
     "name": "extract weight",
-    "func": "// msg.payload is the VERIFIED telemetry JSON (signature, freshness and replay checks passed), e.g.\n// {\"seq\":42,\"weight\":501.37,\"raw\":-123456,\"rssi\":-61,\"uptime_s\":420}\n// weight is null when the HX711 is not responding: skip those messages.\nconst w = msg.payload && msg.payload.weight;\nif (typeof w !== 'number' || !isFinite(w)) return null;\nreturn { payload: w, topic: 'weight' };\n",
+    "func": "// msg.payload is the VERIFIED telemetry JSON (signature, freshness and replay checks passed), e.g.\n// {\"seq\":42,\"ts\":1764000000,\"weight\":501.37,\"raw\":-123456,\"rssi\":-61,\"uptime_s\":420}\n// weight is null when the HX711 is not responding: skip those messages.\nconst w = msg.payload && msg.payload.weight;\nif (typeof w !== 'number' || !isFinite(w)) return null;\nreturn { payload: w, topic: 'weight' };\n",
     "outputs": 1,
     "timeout": 0,
     "noerr": 0,
@@ -238,16 +252,16 @@
         "color": "#5cd65c"
       },
       {
-        "from": "700",
-        "color": "#ffc800"
+        "from": "1000.01",
+        "color": "#ff9800"
       },
       {
-        "from": "900",
+        "from": "2500.01",
         "color": "#ea5353"
       }
     ],
     "min": 0,
-    "max": 1000,
+    "max": 5000,
     "sizeThickness": 16,
     "sizeGap": 4,
     "sizeKeyThickness": 8,
@@ -319,8 +333,8 @@
     "id": "a5f0c1d2e3b40114",
     "type": "function",
     "z": "a5f0c1d2e3b40001",
-    "name": "sudden weight change",
-    "func": "// Sudden weight change detector.\n// Input: msg.payload = weight in g (from \"extract weight\").\n// Emits an alert object when the weight moves by THRESHOLD_G or more between two readings.\nconst THRESHOLD_G = 50;     // size of the jump that counts as \"sudden\" (same unit as the weight)\nconst COOLDOWN_MS = 5000;   // minimum time between two alerts\n\nconst w = msg.payload;\nconst prev = context.get('prev');\ncontext.set('prev', w);\nif (prev === undefined) return null;   // first reading: nothing to compare with\n\nconst delta = w - prev;\nif (Math.abs(delta) < THRESHOLD_G) return null;\n\nconst now = Date.now();\nif (now - (context.get('lastAlert') || 0) < COOLDOWN_MS) return null;\ncontext.set('lastAlert', now);\n\nreturn {\n  payload: {\n    type: 'weight_change',\n    direction: delta > 0 ? 'increase' : 'decrease',\n    delta: Math.round(delta * 100) / 100,\n    previous: prev,\n    current: w,\n    time: new Date(now).toISOString()\n  }\n};\n",
+    "name": "weight change >= 100 g",
+    "func": "// Significant weight change detector.\n// Input: msg.payload = weight in g (from \"extract weight\").\n// Emits one alert EVERY time the weight moves by THRESHOLD_G or more versus the previous reading.\nconst THRESHOLD_G = 100;\n\nconst w = msg.payload;\nconst prev = context.get('prev');\ncontext.set('prev', w);\nif (prev === undefined) return null;   // first reading: nothing to compare with\n\nconst delta = w - prev;\nif (Math.abs(delta) < THRESHOLD_G) return null;\n\n// ASCII only: this text is also shown on the device's OLED.\nconst sign = delta > 0 ? '+' : '-';\nreturn {\n  payload: {\n    level: 'warn',\n    text: 'Weight ' + sign + Math.round(Math.abs(delta)) + ' g (' + Math.round(prev) + ' -> ' + Math.round(w) + ')'\n  }\n};\n",
     "outputs": 1,
     "timeout": 0,
     "noerr": 0,
@@ -331,45 +345,9 @@
     "y": 240,
     "wires": [
       [
-        "a5f0c1d2e3b40115",
-        "a5f0c1d2e3b40116"
+        "a5f0c1d2e3b40130"
       ]
     ]
-  },
-  {
-    "id": "a5f0c1d2e3b40115",
-    "type": "mqtt out",
-    "z": "a5f0c1d2e3b40001",
-    "name": "alert -> broker (retained)",
-    "topic": "iot/T23/alert",
-    "qos": "1",
-    "retain": "true",
-    "respTopic": "",
-    "contentType": "",
-    "userProps": "",
-    "correl": "",
-    "expiry": "",
-    "broker": "a5f0c1d2e3b40020",
-    "x": 680,
-    "y": 240,
-    "wires": []
-  },
-  {
-    "id": "a5f0c1d2e3b40116",
-    "type": "debug",
-    "z": "a5f0c1d2e3b40001",
-    "name": "weight alerts",
-    "active": true,
-    "tosidebar": true,
-    "console": false,
-    "tostatus": false,
-    "complete": "payload",
-    "targetType": "msg",
-    "statusVal": "",
-    "statusType": "auto",
-    "x": 670,
-    "y": 280,
-    "wires": []
   },
   {
     "id": "a5f0c1d2e3b4010a",
@@ -402,7 +380,7 @@
     "width": 6,
     "height": 1,
     "name": "Device status text",
-    "label": "Device status (unsigned, broker-reported)",
+    "label": "Device status",
     "format": "{{msg.payload}}",
     "layout": "row-spread",
     "style": false,
@@ -422,7 +400,7 @@
     "type": "function",
     "z": "a5f0c1d2e3b40001",
     "name": "offline detector",
-    "func": "// Offline detector for the device status topic (iot/<TEAM_ID>/status).\n// msg.payload is \"online\" or \"offline\". \"offline\" is the Last Will the broker publishes\n// when the device disappears, or the message the device sends before a planned shutdown.\nconst state = String(msg.payload).trim().toLowerCase();\nif (state !== 'online' && state !== 'offline') return null;   // ignore anything unexpected\n\nconst prev = context.get('state');\ncontext.set('state', state);\nif (state === prev) return null;                              // no change: stay quiet\n\nconst time = new Date().toLocaleString();\n\nif (state === 'offline') {\n  // Changed to offline (also fires if the first message we see after deploy is a\n  // retained \"offline\", because the device really is down).\n  return { payload: 'ALERT: device offline at ' + time };\n}\n\n// Back online: only announce it if we previously saw it offline\n// (stay quiet for the first \"online\" after deploy).\nif (prev === 'offline') {\n  return {\n    payload: 'Device back online at ' + time,\n    color: '#2e7d32',    // green instead of the red alert colour\n    displayTime: 5       // seconds, then it disappears on its own\n  };\n}\nreturn null;\n",
+    "func": "// Offline detector for the device status topic (iot/<TEAM_ID>/status).\n// msg.payload is \"online\" or \"offline\".\nconst state = String(msg.payload).trim().toLowerCase();\nif (state !== 'online' && state !== 'offline') return null;   // ignore anything unexpected\n\nconst prev = context.get('state');\ncontext.set('state', state);\nif (state === prev) return null;                              // no change: stay quiet\n\nif (state === 'offline') {\n  return { payload: { level: 'danger', text: 'Device offline' } };\n}\n// Back online: only announce it if we previously saw it offline.\nif (prev === 'offline') {\n  return { payload: { level: 'ok', text: 'Device back online' } };\n}\nreturn null;\n",
     "outputs": 1,
     "timeout": 0,
     "noerr": 0,
@@ -433,34 +411,100 @@
     "y": 360,
     "wires": [
       [
-        "a5f0c1d2e3b4010d",
+        "a5f0c1d2e3b40130"
+      ]
+    ]
+  },
+  {
+    "id": "a5f0c1d2e3b40125",
+    "type": "trigger",
+    "z": "a5f0c1d2e3b40001",
+    "name": "no verified data for 15 s",
+    "op1": "",
+    "op2": "{\"level\":\"danger\",\"text\":\"SECURITY: no VERIFIED data for 15 s\"}",
+    "op1type": "nul",
+    "op2type": "json",
+    "duration": "15",
+    "extend": true,
+    "overrideDelay": false,
+    "units": "s",
+    "reset": "",
+    "bytopic": "all",
+    "topic": "topic",
+    "outputs": 1,
+    "x": 680,
+    "y": 500,
+    "wires": [
+      [
+        "a5f0c1d2e3b40130"
+      ]
+    ]
+  },
+  {
+    "id": "a5f0c1d2e3b40130",
+    "type": "function",
+    "z": "a5f0c1d2e3b40001",
+    "name": "alert log",
+    "func": "// Every alert arrives here as {level, text}. level = 'danger' | 'warn' | 'ok' | 'info'.\n// Output 1: the full alert list (newest first) for the dashboard.\n// Output 2: one text line for the device's OLED (published on iot/T23/alert).\nconst MAX_ALERTS = 100;\nconst a = msg.payload;\nif (!a || typeof a.text !== 'string') return null;\n\nconst now = new Date();\nconst n = (flow.get('alertSeq') || 0) + 1;\nflow.set('alertSeq', n);\n\nconst list = flow.get('alerts') || [];\nlist.unshift({ id: n, time: now.toLocaleString(), level: a.level || 'info', text: a.text });\nif (list.length > MAX_ALERTS) list.length = MAX_ALERTS;\nflow.set('alerts', list);\n\nconst hhmm = now.toLocaleTimeString('en-GB').slice(0, 5);\nreturn [\n  { payload: list },\n  { payload: hhmm + ' ' + a.text }\n];\n",
+    "outputs": 2,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 640,
+    "y": 340,
+    "wires": [
+      [
+        "a5f0c1d2e3b40131"
+      ],
+      [
+        "a5f0c1d2e3b40115",
         "a5f0c1d2e3b4010e"
       ]
     ]
   },
   {
-    "id": "a5f0c1d2e3b4010d",
-    "type": "ui-notification",
+    "id": "a5f0c1d2e3b40131",
+    "type": "ui-template",
     "z": "a5f0c1d2e3b40001",
-    "ui": "a5f0c1d2e3b40010",
-    "position": "top right",
-    "colorDefault": false,
-    "color": "#c62828",
-    "displayTime": "0",
-    "showCountdown": false,
-    "outputs": 1,
-    "allowDismiss": true,
-    "dismissText": "Dismiss",
-    "allowConfirm": false,
-    "confirmText": "Confirm",
-    "raw": false,
+    "group": "a5f0c1d2e3b40015",
+    "page": "",
+    "ui": "",
+    "name": "Alert list (scrolling)",
+    "order": 1,
+    "width": 12,
+    "height": 6,
+    "head": "",
+    "format": "<template>\n  <div class=\"alert-list\">\n    <div v-if=\"!alerts.length\" class=\"alert-empty\">No alerts yet</div>\n    <div v-for=\"a in alerts\" :key=\"a.id\" :class=\"['alert-row', a.level]\">\n      <span class=\"alert-time\">{{ a.time }}</span>\n      <span class=\"alert-text\">{{ a.text }}</span>\n    </div>\n  </div>\n</template>\n\n<script>\nexport default {\n  computed: {\n    alerts() {\n      return (this.msg && Array.isArray(this.msg.payload)) ? this.msg.payload : []\n    }\n  }\n}\n</script>\n\n<style>\n.alert-list { max-height: 300px; overflow-y: auto; }\n.alert-empty { color: #717171; padding: 8px; }\n.alert-row { display: flex; gap: 12px; padding: 6px 10px; margin-bottom: 4px; border-left: 4px solid #0064a4; background: #f1f5f9; border-radius: 3px; }\n.alert-row.danger { border-left-color: #c62828; }\n.alert-row.warn { border-left-color: #ff9800; }\n.alert-row.ok { border-left-color: #2e7d32; }\n.alert-time { color: #717171; white-space: nowrap; }\n</style>\n",
+    "storeOutMessages": true,
+    "passthrough": false,
+    "resendOnRefresh": true,
+    "templateScope": "local",
     "className": "",
-    "name": "Alerts (stay until dismissed)",
-    "x": 680,
-    "y": 340,
+    "x": 900,
+    "y": 320,
     "wires": [
       []
     ]
+  },
+  {
+    "id": "a5f0c1d2e3b40115",
+    "type": "mqtt out",
+    "z": "a5f0c1d2e3b40001",
+    "name": "alert -> device OLED",
+    "topic": "iot/T23/alert",
+    "qos": "1",
+    "retain": "false",
+    "respTopic": "",
+    "contentType": "",
+    "userProps": "",
+    "correl": "",
+    "expiry": "",
+    "broker": "a5f0c1d2e3b40020",
+    "x": 900,
+    "y": 380,
+    "wires": []
   },
   {
     "id": "a5f0c1d2e3b4010e",
@@ -475,8 +519,8 @@
     "targetType": "msg",
     "statusVal": "",
     "statusType": "auto",
-    "x": 650,
-    "y": 400,
+    "x": 890,
+    "y": 440,
     "wires": []
   },
   {
@@ -523,7 +567,7 @@
     "type": "function",
     "z": "a5f0c1d2e3b40001",
     "name": "verify ES256 signature",
-    "func": "// Verify the ES256 signature on each telemetry message (signed by the ATECC608A in the device).\n// Output 1: the VERIFIED reading (parsed JSON object).   Output 2: a security alert (text).\nconst MAX_AGE_S = 60;   // reject readings whose device timestamp is further than this from now\n\nfunction alertMsg(text) { return [null, { payload: 'SECURITY: ' + text }]; }\n\nlet s;\ntry { s = JSON.parse(String(msg.payload)); } catch (e) { return alertMsg('unparseable message on the signature topic'); }\nif (!s || s.alg !== 'ES256' || typeof s.sig !== 'string' || !/^[0-9a-f]{128}$/i.test(s.sig)) {\n  return alertMsg('malformed signature message');\n}\n\nconst pubHex = flow.get('pubkey');\nif (!pubHex) return alertMsg('signature received but no device public key is known yet');\n\n// Find the telemetry this signature belongs to (one-shot: it cannot be matched twice).\nconst pending = flow.get('pending') || {};\nconst k = s.seq + ':' + s.ts;\nconst entry = pending[k];\nif (!entry) return alertMsg('signature for seq ' + s.seq + ' has no matching telemetry (forged or out of order)');\ndelete pending[k];\nflow.set('pending', pending);\n\n// Public key X||Y (64 raw bytes) -> P-256 key. Signature r||s is checked over SHA-256(payload bytes).\nconst pub = Buffer.from(pubHex, 'hex');\nlet ok = false;\ntry {\n  const key = crypto.createPublicKey({\n    key: { kty: 'EC', crv: 'P-256',\n           x: pub.subarray(0, 32).toString('base64url'),\n           y: pub.subarray(32).toString('base64url') },\n    format: 'jwk'\n  });\n  ok = crypto.verify('sha256', Buffer.from(entry.raw, 'utf8'),\n                     { key: key, dsaEncoding: 'ieee-p1363' }, Buffer.from(s.sig, 'hex'));\n} catch (e) { ok = false; }\nif (!ok) return alertMsg('INVALID signature for seq ' + s.seq + ' (forged or corrupted reading rejected)');\n\n// The signature is good, so the timestamp inside it is the device's own.\nconst t = JSON.parse(entry.raw);\nconst ageS = Math.abs(Date.now() / 1000 - t.ts);\nif (typeof t.ts !== 'number' || ageS > MAX_AGE_S) {\n  return alertMsg('stale or replayed reading rejected (timestamp is ' + Math.round(ageS) + ' s off)');\n}\n\n// Replay protection: time must move forward (seq restarts at 1 after a reboot, so ts decides).\nconst last = flow.get('last') || { ts: 0, seq: -1 };\nif (t.ts < last.ts || (t.ts === last.ts && t.seq <= last.seq)) {\n  return alertMsg('replayed or out-of-order reading rejected (seq ' + t.seq + ')');\n}\nif (last.seq >= 0 && t.seq > last.seq + 1) {\n  node.warn('seq gap: ' + (t.seq - last.seq - 1) + ' message(s) lost before seq ' + t.seq);\n}\nflow.set('last', { ts: t.ts, seq: t.seq });\n\nreturn [{ payload: t, topic: 'verified' }, null];\n",
+    "func": "// Verify the ES256 signature on each telemetry message (signed by the ATECC608A in the device).\n// Output 1: the VERIFIED reading (parsed JSON object).   Output 2: a security alert {level, text}.\n// Texts are kept short because they are also shown on the device's OLED.\nconst MAX_AGE_S = 60;   // reject readings whose device timestamp is further than this from now\n\nfunction alertMsg(text) { return [null, { payload: { level: 'danger', text: 'SECURITY: ' + text } }]; }\n\nlet s;\ntry { s = JSON.parse(String(msg.payload)); } catch (e) { return alertMsg('unparseable signature msg'); }\nif (!s || s.alg !== 'ES256' || typeof s.sig !== 'string' || !/^[0-9a-f]{128}$/i.test(s.sig)) {\n  return alertMsg('malformed signature msg');\n}\n\nconst pubHex = flow.get('pubkey');\nif (!pubHex) return alertMsg('signature but no public key yet');\n\n// Find the telemetry this signature belongs to (one-shot: it cannot be matched twice).\nconst pending = flow.get('pending') || {};\nconst k = s.seq + ':' + s.ts;\nconst entry = pending[k];\nif (!entry) return alertMsg('signature seq ' + s.seq + ' has no telemetry');\ndelete pending[k];\nflow.set('pending', pending);\n\n// Public key X||Y (64 raw bytes) -> P-256 key. Signature r||s is checked over SHA-256(payload bytes).\nconst pub = Buffer.from(pubHex, 'hex');\nlet ok = false;\ntry {\n  const key = crypto.createPublicKey({\n    key: { kty: 'EC', crv: 'P-256',\n           x: pub.subarray(0, 32).toString('base64url'),\n           y: pub.subarray(32).toString('base64url') },\n    format: 'jwk'\n  });\n  ok = crypto.verify('sha256', Buffer.from(entry.raw, 'utf8'),\n                     { key: key, dsaEncoding: 'ieee-p1363' }, Buffer.from(s.sig, 'hex'));\n} catch (e) { ok = false; }\nif (!ok) return alertMsg('INVALID signature seq ' + s.seq);\n\n// The signature is good, so the timestamp inside it is the device's own.\nconst t = JSON.parse(entry.raw);\nconst ageS = Math.abs(Date.now() / 1000 - t.ts);\nif (typeof t.ts !== 'number' || ageS > MAX_AGE_S) {\n  return alertMsg('stale reading (' + Math.round(ageS) + ' s off)');\n}\n\n// Replay protection: time must move forward (seq restarts at 1 after a reboot, so ts decides).\nconst last = flow.get('last') || { ts: 0, seq: -1 };\nif (t.ts < last.ts || (t.ts === last.ts && t.seq <= last.seq)) {\n  return alertMsg('replayed reading seq ' + t.seq);\n}\nif (last.seq >= 0 && t.seq > last.seq + 1) {\n  node.warn('seq gap: ' + (t.seq - last.seq - 1) + ' message(s) lost before seq ' + t.seq);\n}\nflow.set('last', { ts: t.ts, seq: t.seq });\n\nreturn [{ payload: t, topic: 'verified' }, null];\n",
     "outputs": 2,
     "timeout": 0,
     "noerr": 0,
@@ -543,8 +587,7 @@
         "a5f0c1d2e3b40125"
       ],
       [
-        "a5f0c1d2e3b4010d",
-        "a5f0c1d2e3b40126"
+        "a5f0c1d2e3b40130"
       ]
     ]
   },
@@ -574,7 +617,7 @@
     "type": "function",
     "z": "a5f0c1d2e3b40001",
     "name": "pin device public key",
-    "func": "// Device public key, retained on iot/T23/pubkey. Anyone who can publish there could swap in\n// their own key and then sign forgeries, so the broker is NOT trusted blindly:\n//  - if a key is pinned (see On Start), anything else is rejected;\n//  - otherwise the first key seen is kept (trust on first use) and later changes are refused.\nconst hex = String(msg.payload).trim().toLowerCase();\nif (!/^[0-9a-f]{128}$/.test(hex)) return { payload: 'SECURITY: malformed message on the public key topic' };\n\nconst pinned = context.get('pinned');\nconst current = flow.get('pubkey');\n\nif (pinned) {\n  if (hex !== pinned) return { payload: 'SECURITY: the public key on the broker does NOT match the pinned key (possible attack). Keeping the pinned key.' };\n  return null;\n}\nif (!current) {\n  flow.set('pubkey', hex);\n  node.warn('Device public key accepted on first use. Pin it in this node (On Start) to be safe: ' + hex);\n  return null;\n}\nif (hex !== current) return { payload: 'SECURITY: the device public key on the broker CHANGED. Keeping the previous key.' };\nreturn null;\n",
+    "func": "// Device public key, retained on iot/T23/pubkey. Anyone who can publish there could swap in\n// their own key and then sign forgeries, so the broker is NOT trusted blindly:\n//  - if a key is pinned (see On Start), anything else is rejected;\n//  - otherwise the first key seen is kept (trust on first use) and later changes are refused.\nfunction sec(text) { return { payload: { level: 'danger', text: 'SECURITY: ' + text } }; }\nconst hex = String(msg.payload).trim().toLowerCase();\nif (!/^[0-9a-f]{128}$/.test(hex)) return sec('malformed public key msg');\n\nconst pinned = context.get('pinned');\nconst current = flow.get('pubkey');\n\nif (pinned) {\n  if (hex !== pinned) return sec('broker key != pinned key');\n  return null;\n}\nif (!current) {\n  flow.set('pubkey', hex);\n  node.warn('Device public key accepted on first use. Pin it in this node (On Start) to be safe: ' + hex);\n  return null;\n}\nif (hex !== current) return sec('public key on broker CHANGED');\nreturn null;\n",
     "outputs": 1,
     "timeout": 0,
     "noerr": 0,
@@ -585,52 +628,8 @@
     "y": 620,
     "wires": [
       [
-        "a5f0c1d2e3b4010d",
-        "a5f0c1d2e3b40126"
+        "a5f0c1d2e3b40130"
       ]
     ]
-  },
-  {
-    "id": "a5f0c1d2e3b40125",
-    "type": "trigger",
-    "z": "a5f0c1d2e3b40001",
-    "name": "no verified data for 15 s",
-    "op1": "",
-    "op2": "SECURITY: no VERIFIED telemetry for 15 s (device offline, or the data is not authentic)",
-    "op1type": "nul",
-    "op2type": "str",
-    "duration": "15",
-    "extend": true,
-    "overrideDelay": false,
-    "units": "s",
-    "reset": "",
-    "bytopic": "all",
-    "topic": "topic",
-    "outputs": 1,
-    "x": 680,
-    "y": 580,
-    "wires": [
-      [
-        "a5f0c1d2e3b4010d",
-        "a5f0c1d2e3b40126"
-      ]
-    ]
-  },
-  {
-    "id": "a5f0c1d2e3b40126",
-    "type": "debug",
-    "z": "a5f0c1d2e3b40001",
-    "name": "security events",
-    "active": true,
-    "tosidebar": true,
-    "console": false,
-    "tostatus": false,
-    "complete": "payload",
-    "targetType": "msg",
-    "statusVal": "",
-    "statusType": "auto",
-    "x": 680,
-    "y": 640,
-    "wires": []
   }
 ]

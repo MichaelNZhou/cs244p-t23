@@ -13,20 +13,21 @@
 #include "iot_provision.h"
 #include "iot_ca_certs.h"   // BROKER_CA_PEM (the broker's root CA) and WRONG_CA_PEM (for the CA WRONG test)
 
-// HX711 load cell over MQTT/TLS: cloud communication.
+// HX711 load cell over MQTT/TLS, with status LEDs and an OLED list of recent weights.
 // Pipeline:
 //   HX711 load cell --> ESP32 --(Wi-Fi, TLS, MQTT, port 8883)--> HiveMQ Cloud broker
 //                                                                   |
 //                              Node-RED on your laptop  <-----------+  (subscribes to iot/<TEAM_ID>/#)
 //
 // Topics:
-//   iot/T23/telemetry      JSON incl. a timestamp "ts", every PERIOD_MS, QoS 0, not retained.
-//                          These exact bytes are what gets signed.
+//   iot/T23/telemetry   JSON incl. a timestamp "ts", every PERIOD_MS, QoS 0, not retained.
+//                       These exact bytes are what gets signed.
 //   iot/T23/telemetry/sig  {"seq":42,"ts":1764000000,"alg":"ES256","sig":"<128 hex = r||s>"}
-//   iot/T23/pubkey         <128 hex = X||Y>, retained: P-256 public key of ATECC608A slot 0
-//   iot/T23/status         "online" / "offline", retained. "offline" is the Last Will.
-//                          NOT authenticated (the broker publishes the Will): judge liveness by
-//                          the signed telemetry instead.
+//                       Published for every reading; nothing is printed to the serial terminal for it.
+//   iot/T23/pubkey      <128 hex = X||Y>, retained: P-256 public key of ATECC608A slot 0
+//   iot/T23/status      "online" / "offline", retained. "offline" is the Last Will.
+//   iot/T23/alert       (device SUBSCRIBES) one line of plain text per dashboard alert,
+//                       published by Node-RED. The newest one is shown on the OLED.
 //
 // Signing: every reading is hashed (SHA-256) and signed by the private key inside the ATECC608A,
 // which never leaves the chip. The subscriber verifies the signature with the public key and
@@ -34,25 +35,44 @@
 // needs the NTP clock). The code only READS the chip's configuration and never locks anything:
 // a chip that is not provisioned is reported, not "fixed" (ask a TA).
 //
+// LEDs (same bands as the dashboard gauge):
+//   GREEN   0 .. 1000 g   (also below 0)
+//   ORANGE  >1000 .. 2500 g
+//   RED     >2500 .. 5000 g (and above)
+//   All LEDs are off if the HX711 is missing or LED mode is OFF.
+//
+// OLED: current weight, the last 5 readings as scrolling text (newest on top), and the latest alert text.
+//
 // Secrets (Wi-Fi password, MQTT password) are stored in NVS via Preferences, not in this file.
 //
 // Serial commands at startup:  PROVISION (re-enter credentials), FORGET (erase them)
-// Serial commands while running: HELP, STATUS, PUB, TARE, CAL <weight>, CA GOOD, CA WRONG, PUBKEY, PROVISION, FORGET
-//
-// TLS: the broker certificate is VERIFIED against a root CA (net.setCACert). "CA WRONG" loads a
-// wrong CA on purpose: the handshake must fail, which proves verification is really on.
+// Serial commands while running: HELP, STATUS, PUB, TARE, CAL <weight>, LED AUTO, LED OFF,
+//                                CA GOOD, CA WRONG, PUBKEY, PROVISION, FORGET
 //
 // Calibrating the load cell:
 //   1. Remove everything from the scale and type TARE.
 //   2. Place a known weight (e.g. 500 g) and type CAL 500.
-//   The calibration factor is saved to NVS and reused after reboot.
 
 // ---------------- Team settings (not secret) ----------------
 #define TEAM_ID "T23"
 
 // HX711 wiring (same pins as the working calibration sketch).
-constexpr int HX711_DOUT_PIN = 16;
-constexpr int HX711_SCK_PIN  = 4;
+constexpr int HX711_DOUT_PIN = 32;   // VP; rewired from GPIO 16, which is the OLED DC pin
+constexpr int HX711_SCK_PIN  = 33;   // rewired from GPIO 4, which is now the yellow LED
+
+// LED wiring on the kit: LED_1 = red (GPIO 2), LED_2 = yellow (GPIO 4), LED_3 = green (GPIO 15).
+constexpr int LED_RED_PIN    = 2;
+constexpr int LED_ORANGE_PIN = 4;    // the yellow LED
+constexpr int LED_GREEN_PIN  = 15;
+
+// Weight bands (grams). Green <= GREEN_MAX_G < Orange <= ORANGE_MAX_G < Red. Keep in sync with the gauge.
+constexpr float GREEN_MAX_G  = 1000.0f;
+constexpr float ORANGE_MAX_G = 2500.0f;
+
+// OLED: iot_display.h returns the Adafruit_SSD1306 (128x64, SPI) from iotDisplay().
+#define OLED iotDisplay()
+constexpr uint16_t OLED_ON = 1;               // SSD1306_WHITE
+constexpr uint32_t ALERT_SHOW_MS = 30000;     // how long an alert stays on the OLED
 
 constexpr uint16_t MQTT_PORT        = 8883;
 constexpr uint16_t MQTT_KEEPALIVE_S = 15;
@@ -61,9 +81,7 @@ constexpr uint32_t BACKOFF_START_MS = 1000;
 constexpr uint32_t BACKOFF_MAX_MS   = 30000;
 constexpr uint32_t CLOCK_WAIT_MS    = 20000;   // how long to wait for NTP before trying TLS anyway
 
-// Publish period: a weight can change quickly (someone puts an item on the scale), so we use
-// 2 s. That is 43,200 messages/day; the HX711 itself samples at 10 SPS, so faster than ~1 s
-// adds no new information. Raise this if you only log slow changes (e.g. a filling tank).
+// Publish (and graph sample) period. 2 s = 43,200 messages/day.
 constexpr uint32_t PERIOD_MS = 2000;
 
 // ---------------- Globals ----------------
@@ -84,14 +102,14 @@ bool useWrongCa = false;       // "CA WRONG" demo: verification must make the ha
 
 const String TOPIC_TELEMETRY = String("iot/") + TEAM_ID + "/telemetry";
 const String TOPIC_STATUS    = String("iot/") + TEAM_ID + "/status";
+const String TOPIC_ALERT     = String("iot/") + TEAM_ID + "/alert";
 const String TOPIC_SIG       = String("iot/") + TEAM_ID + "/telemetry/sig";
 const String TOPIC_PUBKEY    = String("iot/") + TEAM_ID + "/pubkey";
 String clientId;
 
 HX711 scale;
 bool scaleOk = false;
-// Counts per unit. -28 is the divisor from the working calibration sketch
-// (reading = get_units(10) / -28 with scale 1). The sign is part of the factor.
+// Counts per unit. -28 is the divisor from the working calibration sketch.
 // A factor saved in NVS by the CAL command overrides this default.
 constexpr float DEFAULT_CAL_FACTOR = -28.0f;
 
@@ -99,6 +117,24 @@ uint32_t backoffMs   = BACKOFF_START_MS;
 uint32_t lastMqttTry = 0;
 uint32_t seqNo       = 0;
 uint32_t pubOk = 0, pubFail = 0, reconnects = 0;
+
+// Latest reading + the last few readings for the OLED text list.
+constexpr int HIST_N = 5;          // rows of text that fit between the header and the alert area
+float hist[HIST_N];
+uint32_t histMs[HIST_N];         // millis() when each sample was taken
+int histHead = 0, histCount = 0;     // histHead = next write index
+float lastWeight = 0.0f;
+bool haveWeight = false;
+
+// LEDs
+bool ledAuto = true;
+int  ledLevel = -1;                  // -1 off, 0 green, 1 orange, 2 red
+const char* LEVEL_NAMES[] = { "GREEN", "ORANGE", "RED" };
+
+// Latest alert received from Node-RED
+String alertText;
+uint32_t alertAt = 0;
+bool haveAlert = false;
 
 ATECCX08A atecc;
 bool eccSigning = false;       // true only if the chip is provisioned (locked) and we read its key
@@ -181,6 +217,35 @@ void runProvisioning() {
 }
 
 // ============================================================================================
+// LEDs
+// ============================================================================================
+
+int weightLevel(float w) {
+  if (w <= GREEN_MAX_G)  return 0;
+  if (w <= ORANGE_MAX_G) return 1;
+  return 2;
+}
+
+void setLeds(int level) {
+  ledLevel = level;
+  digitalWrite(LED_GREEN_PIN,  level == 0 ? HIGH : LOW);
+  digitalWrite(LED_ORANGE_PIN, level == 1 ? HIGH : LOW);
+  digitalWrite(LED_RED_PIN,    level == 2 ? HIGH : LOW);
+}
+
+void initLeds() {
+  pinMode(LED_GREEN_PIN, OUTPUT);
+  pinMode(LED_ORANGE_PIN, OUTPUT);
+  pinMode(LED_RED_PIN, OUTPUT);
+  setLeds(-1);
+}
+
+void updateLeds(bool valid, float w) {
+  if (!ledAuto || !valid) { setLeds(-1); return; }
+  setLeds(weightLevel(w));
+}
+
+// ============================================================================================
 // HX711 load cell: calibration stored in NVS
 // ============================================================================================
 
@@ -230,14 +295,49 @@ void doCalibrate(float knownWeight) {
   Serial.println(" (saved to NVS)");
 }
 
+// One measurement: updates the LEDs and the graph history, whether or not MQTT is up.
+struct Reading { bool ok; float w; long raw; };
+
+Reading takeReading() {
+  Reading r = { false, 0.0f, 0 };
+  if (scaleOk && scale.wait_ready_timeout(300)) {
+    r.raw = scale.read_average(10);            // 10 samples; ~1 s at 10 SPS
+    r.w   = (float)(r.raw - scale.get_offset()) / scale.get_scale();
+    r.ok  = true;
+    lastWeight = r.w;
+    haveWeight = true;
+    hist[histHead] = r.w;
+    histMs[histHead] = millis();
+    histHead = (histHead + 1) % HIST_N;
+    if (histCount < HIST_N) histCount++;
+  }
+  updateLeds(r.ok, r.w);
+  return r;
+}
+
 // ============================================================================================
 // MQTT over TLS
 // ============================================================================================
 
+// Alerts from Node-RED arrive as one plain-text line; keep the newest for the OLED.
+void onMqttMessage(char* topic, byte* payload, unsigned int len) {
+  if (TOPIC_ALERT != topic) return;
+  String s;
+  for (unsigned int i = 0; i < len && i < 60; i++) {
+    char c = (char)payload[i];
+    if (c >= 32 && c < 127) s += c;            // printable ASCII only (the OLED font)
+  }
+  if (s.length() == 0) return;
+  alertText = s;
+  alertAt = millis();
+  haveAlert = true;
+  Serial.print("ALERT "); Serial.println(s);
+}
+
 void configureMqtt() {
   // Verify the broker: the ESP32 checks the certificate chain up to this root CA AND that the
-  // certificate name matches creds.mqttHost. If either check fails, the handshake fails.
-  // Certificate dates are checked too, so the clock must be set first (see maintainMqtt).
+  // certificate name matches creds.mqttHost. Certificate dates are checked too, so the clock
+  // must be set first (see maintainMqtt).
   if (useWrongCa) {
     net.setCACert(WRONG_CA_PEM);
     Serial.println("TLS: using the WRONG CA (demo, the handshake must fail)");
@@ -246,6 +346,7 @@ void configureMqtt() {
     Serial.println("TLS: using the broker root CA (iot_ca_certs.h)");
   }
   mqtt.setServer(creds.mqttHost.c_str(), MQTT_PORT);
+  mqtt.setCallback(onMqttMessage);
   mqtt.setKeepAlive(MQTT_KEEPALIVE_S);
   mqtt.setSocketTimeout(5);
   mqtt.setBufferSize(512);
@@ -268,8 +369,7 @@ const char* mqttStateText(int s) {
 }
 
 // Called after a failed connect with state -2 (TCP/TLS never completed). Tells you WHICH step
-// failed: DNS, the TCP connection, or the TLS handshake. Costs one extra attempt per failure,
-// which the reconnect backoff already spaces out.
+// failed: DNS, the TCP connection, or the TLS handshake.
 void diagnoseConnection() {
   Serial.println("--- connection diagnostics ---");
   Serial.print("  IP "); Serial.print(WiFi.localIP());
@@ -336,6 +436,7 @@ bool mqttConnect() {
   }
 
   mqtt.publish(TOPIC_STATUS.c_str(), "online", true);
+  mqtt.subscribe(TOPIC_ALERT.c_str(), 1);        // alerts for the OLED
   if (eccSigning) {
     char hex[129];
     toHex(devicePubKey, 64, hex);
@@ -421,7 +522,7 @@ void initSecureElement() {
   Serial.print("  slot 0 locked: ");    Serial.println(atecc.slot0LockStatus ? "yes" : "NO");
 
   if (!atecc.configLockStatus || !atecc.dataOTPLockStatus) {
-    Serial.println("ATECC608A NOT PROVISIONED — ask a TA (do not lock it yourself). Readings will NOT be signed.");
+    Serial.println("ATECC608A NOT PROVISIONED - ask a TA (do not lock it yourself). Readings will NOT be signed.");
     return;
   }
 
@@ -455,11 +556,12 @@ bool signPayload(const char* payload, char* sigHex) {
 // Telemetry
 // ============================================================================================
 
-// Read the load cell and publish one JSON message, then a separate signature message for it.
-// Example payload (these exact bytes are what gets signed):
+// Take one reading (always: it drives the LEDs and the OLED graph), then publish it if MQTT is up.
+// Example payload:
 //   {"seq":42,"ts":1764000000,"weight":501.37,"raw":-123456,"rssi":-61,"uptime_s":420}
 // Returns true if PubSubClient accepted the telemetry message.
 bool publishTelemetry() {
+  Reading r = takeReading();
   if (!mqtt.connected()) return false;
   if (!clockValid()) {   // the timestamp is part of the signed data: never publish a wrong one
     Serial.println("ERR clock not set yet (NTP): not publishing");
@@ -467,11 +569,9 @@ bool publishTelemetry() {
   }
 
   char raw[16] = "null", weight[16] = "null";   // JSON null if the HX711 is missing/not ready
-  if (scaleOk && scale.wait_ready_timeout(300)) {
-    long r = scale.read_average(10);            // 10 samples, same as get_units(10); ~1 s at 10 SPS
-    snprintf(raw, sizeof raw, "%ld", r);
-    float w = (float)(r - scale.get_offset()) / scale.get_scale();
-    snprintf(weight, sizeof weight, "%.2f", w);
+  if (r.ok) {
+    snprintf(raw, sizeof raw, "%ld", r.raw);
+    snprintf(weight, sizeof weight, "%.2f", r.w);
   }
 
   const unsigned long seq = ++seqNo;
@@ -484,9 +584,7 @@ bool publishTelemetry() {
   if (n < 0 || n >= (int)sizeof buf) return false;
 
   bool ok = mqtt.publish(TOPIC_TELEMETRY.c_str(), buf, false);
-  Serial.print(ok ? "PUB " : "PUB FAILED ");
-  Serial.print(eccSigning ? "" : "(UNSIGNED) ");
-  Serial.println(buf);
+  if (!ok) Serial.println("PUB FAILED");   // no per-message print on success
 
   if (ok && eccSigning) {
     char sigHex[129];
@@ -505,11 +603,53 @@ bool publishTelemetry() {
 }
 
 // ============================================================================================
+// OLED: scrolling list of recent weights + latest alert
+// ============================================================================================
+
+// i = 0 is the NEWEST stored sample, i = 1 the one before it, ...
+int histIndex(int i) { return (histHead - 1 - i + 2 * HIST_N) % HIST_N; }
+
+void drawOled() {
+  OLED.clearDisplay();
+  OLED.setTextSize(1);
+  OLED.setTextColor(OLED_ON);
+
+  // Header (y 0): current weight and link state.
+  OLED.setCursor(0, 0);
+  if (haveWeight) { OLED.print(lastWeight, 1); OLED.print(" g"); } else OLED.print("no HX711");
+  OLED.setCursor(84, 0);
+  OLED.print(mqtt.connected() ? "MQTT ok" : "MQTT --");
+
+  // Recent weights, newest on top; each new sample pushes the older ones down a row (y 9..41).
+  for (int i = 0; i < histCount; i++) {
+    const int idx = histIndex(i);
+    char line[24];
+    const uint32_t ageS = (millis() - histMs[idx]) / 1000;
+    if (ageS == 0) snprintf(line, sizeof line, "%8.1f g    now", hist[idx]);
+    else           snprintf(line, sizeof line, "%8.1f g   -%lus", hist[idx], (unsigned long)ageS);
+    OLED.setCursor(0, 9 + 8 * i);
+    OLED.print(line);
+  }
+
+  // Bottom 16 px: the latest alert if it is recent, otherwise the LED colour and publish count.
+  if (haveAlert && millis() - alertAt < ALERT_SHOW_MS) {
+    OLED.setCursor(0, 48); OLED.print(alertText.substring(0, 21));
+    OLED.setCursor(0, 56); OLED.print(alertText.substring(21, 42));
+  } else {
+    OLED.setCursor(0, 48);
+    OLED.print("LED: "); OLED.print(ledLevel >= 0 ? LEVEL_NAMES[ledLevel] : "off");
+    OLED.setCursor(0, 56);
+    OLED.print("Published: "); OLED.print((unsigned long)pubOk);
+  }
+  OLED.display();
+}
+
+// ============================================================================================
 // Serial console
 // ============================================================================================
 
 void printHelp() {
-  Serial.println("Commands: HELP | STATUS | PUB (publish now) | TARE | CAL <weight> | CA GOOD | CA WRONG | PUBKEY | PROVISION | FORGET");
+  Serial.println("Commands: HELP | STATUS | PUB (publish now) | TARE | CAL <weight> | LED AUTO | LED OFF | CA GOOD | CA WRONG | PUBKEY | PROVISION | FORGET");
 }
 
 void printStatus() {
@@ -521,6 +661,8 @@ void printStatus() {
   Serial.print("  clock : "); Serial.println(clockValid() ? "set (NTP)" : "NOT set");
   Serial.print("  signing: "); Serial.println(eccSigning ? "ATECC608A slot 0 (ES256)" : "OFF: readings are UNSIGNED");
   Serial.print("  signed ok/failed: "); Serial.print(sigOk); Serial.print("/"); Serial.println(sigFail);
+  Serial.print("  LEDs  : "); Serial.print(ledAuto ? "AUTO" : "OFF");
+  Serial.print(", now "); Serial.println(ledLevel >= 0 ? LEVEL_NAMES[ledLevel] : "off");
   Serial.print("  HX711: "); Serial.print(scaleOk ? "OK, factor " : "not found");
   if (scaleOk) Serial.print(scale.get_scale(), 4);
   Serial.println();
@@ -550,6 +692,8 @@ void handleCommand(String line) {
     Serial.println(hex);
     return;
   }
+  if (line == "LED AUTO") { ledAuto = true;  updateLeds(haveWeight, lastWeight); Serial.println("OK LEDs follow the weight"); return; }
+  if (line == "LED OFF")  { ledAuto = false; setLeds(-1); Serial.println("OK LEDs off"); return; }
   if (line == "CA WRONG" || line == "CA GOOD") {
     useWrongCa = (line == "CA WRONG");
     goOfflineCleanly();
@@ -586,14 +730,14 @@ void pollConsole() {
 void setup() {
   iotStartSerial("HX711 Cloud Communication");
 
-  // Same as the working HX711 sketch: run the CPU at 80 MHz. At 240 MHz the library's
-  // bit-banged clock is too fast for the HX711 and the readings come out wrong.
+  // Run the CPU at 80 MHz: at 240 MHz the library's bit-banged clock is too fast for the HX711.
   // Done before Wi-Fi starts; Wi-Fi works fine at 80 MHz.
   rtc_cpu_freq_config_t config;
   rtc_clk_cpu_freq_get_config(&config);
   rtc_clk_cpu_freq_to_config(RTC_CPU_FREQ_80M, &config);
   rtc_clk_cpu_freq_set_config_fast(&config);
 
+  initLeds();
   iotInitI2C();
   iotInitSPI();
   iotInitDisplay();
@@ -632,23 +776,16 @@ void loop() {
   pollConsole();
   maintainWiFi();
   maintainMqtt();
-  mqtt.loop();   // EVERY pass: sends keepalive pings, reads incoming packets
+  mqtt.loop();   // EVERY pass: sends keepalive pings, reads incoming packets (incl. alerts)
 
+  // Sample every period (LEDs + graph keep working offline); publish only when connected.
   static uint32_t lastPub = 0;
   if (iotEvery(PERIOD_MS, lastPub)) {
-    if (mqtt.connected()) {
-      if (publishTelemetry()) pubOk++; else pubFail++;
-    }
+    const bool wasConnected = mqtt.connected();
+    const bool ok = publishTelemetry();
+    if (wasConnected) { if (ok) pubOk++; else pubFail++; }
   }
 
   static uint32_t lastDraw = 0;
-  if (iotEvery(1000, lastDraw)) {
-    const bool w = (WiFi.status() == WL_CONNECTED);
-    String t = "no HX711";
-    if (scaleOk && scale.is_ready()) t = String(scale.get_units(1), 1);
-    iotDisplayLines(String("HX711  ") + TEAM_ID,
-                    w ? "WiFi " + String((int)WiFi.RSSI()) + " dBm" : String("WiFi: down"),
-                    mqtt.connected() ? String("MQTT: online") : String("MQTT: retrying"),
-                    t + "  sent " + String((unsigned long)pubOk));
-  }
+  if (iotEvery(1000, lastDraw)) drawOled();
 }
